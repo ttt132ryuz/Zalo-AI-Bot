@@ -1,6 +1,7 @@
-import asyncio
-import inspect
 import os
+import threading
+import time
+import requests
 from flask import Flask, request
 from google import genai
 from zalo_bot import Bot, Update
@@ -8,8 +9,9 @@ from zalo_bot.ext import Dispatcher, CommandHandler, MessageHandler, filters
 
 ZALO_TOKEN = os.environ.get("ZALO_BOT_TOKEN")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # Ví dụ: https://zalo-ai-bot-jwc8.onrender.com/webhook
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "zalo-bot-secret-token")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "zalo-bot-secret-token").strip()
+AUTO_SET_WEBHOOK = os.environ.get("AUTO_SET_WEBHOOK", "true").lower() == "true"
 
 if not ZALO_TOKEN:
     raise ValueError("Thiếu biến môi trường ZALO_BOT_TOKEN")
@@ -25,15 +27,8 @@ SYSTEM_INSTRUCTION = (
     "ngắn gọn vừa đủ đọc trên điện thoại và giữ mạch hội thoại theo lịch sử."
 )
 
-# Lưu phiên trò chuyện theo từng chat_id
 chat_sessions = {}
 app = Flask(__name__)
-
-
-def run_if_awaitable(result):
-    if inspect.isawaitable(result):
-        return asyncio.run(result)
-    return result
 
 
 def get_or_create_chat(chat_id: str):
@@ -45,26 +40,43 @@ def get_or_create_chat(chat_id: str):
     return chat_sessions[chat_id]
 
 
+def register_webhook_with_retry(url: str, secret_token: str, retries: int = 3, timeout: int = 30):
+    if not url:
+        return False, "Chưa cấu hình biến môi trường WEBHOOK_URL"
+
+    # Thử gọi trực tiếp HTTP endpoint setWebhook với timeout lớn hơn và tự thử lại
+    api_url = f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/setWebhook"
+    payload = {"url": url, "secret_token": secret_token}
+    last_error = ""
+
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(api_url, json=payload, timeout=timeout)
+            return resp.ok, f"Lần {attempt} -> HTTP {resp.status_code}: {resp.text}"
+        except Exception as e:
+            last_error = f"Lần {attempt} -> {type(e).__name__}: {e}"
+            if attempt < retries:
+                time.sleep(2 * attempt)
+
+    return False, f"Thất bại sau {retries} lần thử ({last_error})"
+
+
 def start(update: Update, context):
     user_name = (
         update.effective_user.display_name
         if update.effective_user and update.effective_user.display_name
         else "bạn"
     )
-    run_if_awaitable(
-        update.message.reply_text(
-            f"Xin chào {user_name}! Tôi là trợ lý AI chạy 24/7 trên Zalo. "
-            "Bạn cứ nhắn tin bình thường để trò chuyện, hoặc gõ /reset để xóa ngữ cảnh cũ."
-        )
+    update.message.reply_text(
+        f"Xin chào {user_name}! Tôi là trợ lý AI chạy tự động trên Zalo. "
+        "Bạn cứ nhắn tin bình thường để trò chuyện, hoặc gõ /reset để xóa ngữ cảnh cũ."
     )
 
 
 def reset_chat(update: Update, context):
     chat_id = str(update.effective_chat.id)
     chat_sessions.pop(chat_id, None)
-    run_if_awaitable(
-        update.message.reply_text("Đã xóa lịch sử hội thoại. Chúng ta bắt đầu chủ đề mới nhé!")
-    )
+    update.message.reply_text("Đã xóa lịch sử hội thoại. Chúng ta bắt đầu chủ đề mới nhé!")
 
 
 def handle_message(update: Update, context):
@@ -86,7 +98,7 @@ def handle_message(update: Update, context):
 
     chunk_size = 1800
     for i in range(0, len(reply_text), chunk_size):
-        run_if_awaitable(update.message.reply_text(reply_text[i : i + chunk_size]))
+        update.message.reply_text(reply_text[i : i + chunk_size])
 
 
 dispatcher = Dispatcher(bot, None, workers=0)
@@ -103,19 +115,25 @@ def index():
 @app.route("/webhook", methods=["POST"])
 def webhook():
     update = Update.de_json(request.get_json(force=True), bot)
-    run_if_awaitable(dispatcher.process_update(update))
+    dispatcher.process_update(update)
     return "ok", 200
 
 
 @app.route("/set-webhook", methods=["GET"])
-def set_webhook():
-    if not WEBHOOK_URL:
-        return "Chưa cấu hình biến môi trường WEBHOOK_URL", 400
-    try:
-        run_if_awaitable(bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET))
-        return f"Đã đăng ký Webhook thành công: {WEBHOOK_URL}", 200
-    except Exception as e:
-        return f"Lỗi khi gọi set_webhook: {type(e).__name__}: {e}", 500
+def set_webhook_route():
+    ok, detail = register_webhook_with_retry(WEBHOOK_URL, WEBHOOK_SECRET)
+    status_code = 200 if ok else 500
+    return detail, status_code
+
+
+def _auto_setup_webhook_background():
+    if AUTO_SET_WEBHOOK and WEBHOOK_URL:
+        time.sleep(3)
+        ok, detail = register_webhook_with_retry(WEBHOOK_URL, WEBHOOK_SECRET)
+        print(f"[AUTO WEBHOOK] ok={ok} | {detail}", flush=True)
+
+
+threading.Thread(target=_auto_setup_webhook_background, daemon=True).start()
 
 
 if __name__ == "__main__":
