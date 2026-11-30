@@ -40,8 +40,8 @@ IMAGE_MODELS_AUTO = [
     if m.strip()
 ]
 
-MAX_HISTORY_TURNS = 50
-MAX_DOC_CHARS = 250000
+MAX_HISTORY_TURNS = 20
+MAX_DOC_CHARS = 25000
 
 SYSTEM_INSTRUCTION = (
     "Bạn là trợ lý AI cá nhân trên Zalo, thông minh, thân thiện và hữu ích như Gemini. "
