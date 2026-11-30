@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import os
+import re
 import threading
 import time
 import traceback
@@ -23,14 +24,27 @@ if not GEMINI_KEY:
 
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
-MODEL_NAME = "gemini-2.5-flash"
+
+# Danh sách model ưu tiên: gặp lỗi/quá tải/hết quota sẽ tự chuyển sang model kế tiếp
+MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+]
 
 SYSTEM_INSTRUCTION = (
-    "Bạn là trợ lý AI hữu ích trên Zalo. Trả lời rõ ràng, tự nhiên, "
-    "ngắn gọn vừa đủ đọc trên điện thoại và giữ mạch hội thoại theo lịch sử."
+    "Bạn là trợ lý AI thông minh, thân thiện và phản hồi tự nhiên như ChatGPT hoặc Gemini "
+    "trên ứng dụng nhắn tin Zalo. "
+    "Quy tắc trả lời:\n"
+    "- Giữ mạch hội thoại liền mạch, nhớ ngữ cảnh các tin nhắn trước trong cùng cuộc trò chuyện.\n"
+    "- Trả lời rõ ràng, đi thẳng vào trọng tâm, chia ý hoặc gạch đầu dòng ngắn gọn khi cần để dễ đọc trên điện thoại.\n"
+    "- Không dùng bảng Markdown phức tạp hoặc quá nhiều ký tự trang trí rối mắt gây khó đọc trên Zalo.\n"
+    "- Khi người dùng hỏi nối tiếp ('thế còn...', 'giải thích rõ hơn', 'sửa lại đoạn đó'), hãy hiểu đúng ý đang nói tới."
 )
 
-chat_sessions = {}
+# Lưu lịch sử hội thoại theo chat_id: [{"role": "user"|"model", "text": "..."}]
+chat_histories = {}
+MAX_HISTORY_TURNS = 20  # Giữ tối đa 20 lượt trao đổi gần nhất để phản hồi nhanh & nhẹ RAM
+
 app = Flask(__name__)
 
 
@@ -73,18 +87,83 @@ def get_chat_id(update: Update) -> str:
     return "default"
 
 
+def clean_text_for_zalo(text: str) -> str:
+    # Làm sạch bớt ký tự markdown nặng để hiển thị đẹp trên Zalo
+    text = text.replace("**", "")
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
+    return text.strip()
+
+
 def send_reply(update: Update, text: str):
-    if update and getattr(update, "message", None):
-        run_async_or_sync(update.message.reply_text(text))
+    if not update or not getattr(update, "message", None):
+        return
+    clean = clean_text_for_zalo(text)
+    if not clean:
+        return
+
+    chunk_size = 1600
+    for i in range(0, len(clean), chunk_size):
+        part = clean[i : i + chunk_size]
+        try:
+            run_async_or_sync(update.message.reply_text(part))
+            time.sleep(0.2)
+        except Exception as e:
+            print(f"[SEND ERROR] {type(e).__name__}: {e}", flush=True)
 
 
-def get_or_create_chat(chat_id: str):
-    if chat_id not in chat_sessions:
-        chat_sessions[chat_id] = ai_client.chats.create(
-            model=MODEL_NAME,
-            config={"system_instruction": SYSTEM_INSTRUCTION},
+def build_contents_with_history(chat_id: str, new_user_text: str):
+    history = chat_histories.get(chat_id, [])
+    # Cắt bớt lịch sử nếu quá dài
+    trimmed = history[-(MAX_HISTORY_TURNS * 2) :]
+
+    contents = []
+    for item in trimmed:
+        contents.append(
+            {
+                "role": item["role"],
+                "parts": [{"text": item["text"]}],
+            }
         )
-    return chat_sessions[chat_id]
+    contents.append(
+        {
+            "role": "user",
+            "parts": [{"text": new_user_text}],
+        }
+    )
+    return contents
+
+
+def ask_gemini_with_fallback(chat_id: str, user_text: str) -> str:
+    contents = build_contents_with_history(chat_id, user_text)
+    errors = []
+
+    for model_name in MODELS:
+        for attempt in range(1, 3):
+            try:
+                response = ai_client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config={
+                        "system_instruction": SYSTEM_INSTRUCTION,
+                        "temperature": 0.7,
+                    },
+                )
+                reply = (getattr(response, "text", None) or "").strip()
+                if reply:
+                    # Chỉ lưu vào lịch sử khi gọi thành công
+                    history = chat_histories.setdefault(chat_id, [])
+                    history.append({"role": "user", "text": user_text})
+                    history.append({"role": "model", "text": reply})
+                    chat_histories[chat_id] = history[-(MAX_HISTORY_TURNS * 2) :]
+                    return reply
+                errors.append(f"{model_name} (lần {attempt}): phản hồi rỗng")
+            except Exception as e:
+                err_msg = f"{model_name} (lần {attempt}): {type(e).__name__}: {e}"
+                print(f"[GEMINI RETRY] {err_msg}", flush=True)
+                errors.append(err_msg)
+                time.sleep(1.5 * attempt)
+
+    raise RuntimeError(" | ".join(errors[-3:]))
 
 
 def start(update: Update, context):
@@ -92,15 +171,26 @@ def start(update: Update, context):
     user_name = getattr(user, "display_name", None) or getattr(user, "first_name", None) or "bạn"
     send_reply(
         update,
-        f"Xin chào {user_name}! Tôi là trợ lý AI chạy tự động trên Zalo. "
-        "Bạn cứ nhắn tin bình thường để trò chuyện, hoặc gõ /reset để xóa ngữ cảnh cũ.",
+        f"Chào {user_name}! Mình là trợ lý AI trên Zalo.\n"
+        "- Nhắn tin trực tiếp để hỏi đáp, viết code, dịch thuật hoặc trò chuyện nối tiếp.\n"
+        "- Gõ /reset nếu muốn xóa ngữ cảnh và bắt đầu chủ đề mới.\n"
+        "- Gõ /help để xem hướng dẫn nhanh.",
+    )
+
+
+def help_command(update: Update, context):
+    send_reply(
+        update,
+        "Hướng dẫn sử dụng:\n"
+        "1. Nhắn câu hỏi bất kỳ — mình sẽ nhớ các tin nhắn trước đó để trả lời tiếp.\n"
+        "2. Gõ /reset để làm mới cuộc trò chuyện khi đổi sang chủ đề khác.",
     )
 
 
 def reset_chat(update: Update, context):
     chat_id = get_chat_id(update)
-    chat_sessions.pop(chat_id, None)
-    send_reply(update, "Đã xóa lịch sử hội thoại. Chúng ta bắt đầu chủ đề mới nhé!")
+    chat_histories.pop(chat_id, None)
+    send_reply(update, "Đã xóa ngữ cảnh cũ. Bạn muốn hỏi hoặc trao đổi chủ đề gì tiếp theo?")
 
 
 def handle_message(update: Update, context):
@@ -114,20 +204,20 @@ def handle_message(update: Update, context):
     chat_id = get_chat_id(update)
 
     try:
-        chat = get_or_create_chat(chat_id)
-        response = chat.send_message(user_text)
-        reply_text = (response.text or "").strip() or "Mình chưa tạo được câu trả lời, bạn thử lại nhé."
+        reply_text = ask_gemini_with_fallback(chat_id, user_text)
+        send_reply(update, reply_text)
     except Exception as e:
-        print(f"[GEMINI ERROR] {type(e).__name__}: {e}", flush=True)
-        reply_text = f"Lỗi khi gọi AI: {e}"
-
-    chunk_size = 1800
-    for i in range(0, len(reply_text), chunk_size):
-        send_reply(update, reply_text[i : i + chunk_size])
+        print(f"[AI FINAL ERROR] {type(e).__name__}: {e}", flush=True)
+        send_reply(
+            update,
+            "Hiện tại AI đang hơi quá tải hoặc gặp lỗi kết nối tạm thời. "
+            "Bạn đợi vài giây rồi nhắn lại giúp mình nhé (hoặc gõ /reset nếu cần làm mới).",
+        )
 
 
 dispatcher = Dispatcher(bot, None, workers=0)
 dispatcher.add_handler(CommandHandler("start", start))
+dispatcher.add_handler(CommandHandler("help", help_command))
 dispatcher.add_handler(CommandHandler("reset", reset_chat))
 dispatcher.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
