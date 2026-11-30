@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 import os
 from flask import Flask, request
 from google import genai
@@ -28,6 +30,12 @@ chat_sessions = {}
 app = Flask(__name__)
 
 
+def run_if_awaitable(result):
+    if inspect.isawaitable(result):
+        return asyncio.run(result)
+    return result
+
+
 def get_or_create_chat(chat_id: str):
     if chat_id not in chat_sessions:
         chat_sessions[chat_id] = ai_client.chats.create(
@@ -43,16 +51,20 @@ def start(update: Update, context):
         if update.effective_user and update.effective_user.display_name
         else "bạn"
     )
-    update.message.reply_text(
-        f"Xin chào {user_name}! Tôi là trợ lý AI chạy 24/7 trên Zalo. "
-        "Bạn cứ nhắn tin bình thường để trò chuyện, hoặc gõ /reset để xóa ngữ cảnh cũ."
+    run_if_awaitable(
+        update.message.reply_text(
+            f"Xin chào {user_name}! Tôi là trợ lý AI chạy 24/7 trên Zalo. "
+            "Bạn cứ nhắn tin bình thường để trò chuyện, hoặc gõ /reset để xóa ngữ cảnh cũ."
+        )
     )
 
 
 def reset_chat(update: Update, context):
     chat_id = str(update.effective_chat.id)
     chat_sessions.pop(chat_id, None)
-    update.message.reply_text("Đã xóa lịch sử hội thoại. Chúng ta bắt đầu chủ đề mới nhé!")
+    run_if_awaitable(
+        update.message.reply_text("Đã xóa lịch sử hội thoại. Chúng ta bắt đầu chủ đề mới nhé!")
+    )
 
 
 def handle_message(update: Update, context):
@@ -74,7 +86,7 @@ def handle_message(update: Update, context):
 
     chunk_size = 1800
     for i in range(0, len(reply_text), chunk_size):
-        update.message.reply_text(reply_text[i : i + chunk_size])
+        run_if_awaitable(update.message.reply_text(reply_text[i : i + chunk_size]))
 
 
 dispatcher = Dispatcher(bot, None, workers=0)
@@ -91,7 +103,7 @@ def index():
 @app.route("/webhook", methods=["POST"])
 def webhook():
     update = Update.de_json(request.get_json(force=True), bot)
-    dispatcher.process_update(update)
+    run_if_awaitable(dispatcher.process_update(update))
     return "ok", 200
 
 
@@ -99,8 +111,11 @@ def webhook():
 def set_webhook():
     if not WEBHOOK_URL:
         return "Chưa cấu hình biến môi trường WEBHOOK_URL", 400
-    bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET)
-    return f"Đã đăng ký Webhook thành công: {WEBHOOK_URL}", 200
+    try:
+        run_if_awaitable(bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET))
+        return f"Đã đăng ký Webhook thành công: {WEBHOOK_URL}", 200
+    except Exception as e:
+        return f"Lỗi khi gọi set_webhook: {type(e).__name__}: {e}", 500
 
 
 if __name__ == "__main__":
