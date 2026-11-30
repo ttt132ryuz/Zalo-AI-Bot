@@ -6,15 +6,8 @@ from zalo_bot.ext import Dispatcher, CommandHandler, MessageHandler, filters
 
 ZALO_TOKEN = os.environ.get("ZALO_BOT_TOKEN")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # Ví dụ: https://zalo-ai-bot-jwc8.onrender.com/webhook
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "zalo-bot-secret-token")
-
-
-@app.route("/set-webhook", methods=["GET"])
-def set_webhook():
-    if not WEBHOOK_URL:
-        return "Chưa cấu hình biến môi trường WEBHOOK_URL", 400
-    bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET)
-    return f"Đã đăng ký Webhook thành công: {WEBHOOK_URL}", 200
 
 if not ZALO_TOKEN:
     raise ValueError("Thiếu biến môi trường ZALO_BOT_TOKEN")
@@ -106,7 +99,7 @@ def webhook():
 def set_webhook():
     if not WEBHOOK_URL:
         return "Chưa cấu hình biến môi trường WEBHOOK_URL", 400
-    bot.set_webhook(url=WEBHOOK_URL)
+    bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET)
     return f"Đã đăng ký Webhook thành công: {WEBHOOK_URL}", 200
 
 
