@@ -31,7 +31,7 @@ ai_client = genai.Client(api_key=GEMINI_KEY)
 # Giữ đúng chuỗi model ưu tiên của bạn và dự phòng an toàn
 MODELS_AUTO = [
     m.strip()
-    for m in os.environ.get("GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.8-flash").split(",")
+    for m in os.environ.get("GEMINI_MODELS", "gemini-2.5-flash-lite,gemini-2.5-flash,gemini-3.5-flash-lite,gemini-3.8-flash").split(",")
     if m.strip()
 ]
 
