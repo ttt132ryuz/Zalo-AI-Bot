@@ -3,4 +3,3 @@ gunicorn
 requests
 python-zalo-bot
 google-genai
-pillow
