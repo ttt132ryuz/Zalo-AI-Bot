@@ -23,20 +23,14 @@ if not GEMINI_KEY:
 
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
-MODEL_NAME = "gemini-3.8-flash"
+MODEL_NAME = "gemini-2.5-flash"
 
 SYSTEM_INSTRUCTION = (
-    "Bạn là trợ lý AI thông minh, thân thiện và hữu ích trên Zalo, "
-    "trò chuyện tự nhiên giống ChatGPT và Gemini. "
-    "Hãy trả lời chính xác, có cấu trúc rõ ràng (dùng gạch đầu dòng hoặc đoạn ngắn khi cần), "
-    "giữ mạch hội thoại xuyên suốt theo lịch sử chat và không bịa thông tin."
+    "Bạn là trợ lý AI hữu ích trên Zalo. Trả lời rõ ràng, tự nhiên, "
+    "ngắn gọn vừa đủ đọc trên điện thoại và giữ mạch hội thoại theo lịch sử."
 )
 
-# Lưu lịch sử tin nhắn theo chat_id: list of {"role": "user"|"model", "text": "..."}
-conversation_history = {}
-history_lock = threading.Lock()
-MAX_TURNS = 20  # Giữ tối đa 20 lượt trao đổi gần nhất (40 tin nhắn) cho mỗi chat
-
+chat_sessions = {}
 app = Flask(__name__)
 
 
@@ -80,56 +74,17 @@ def get_chat_id(update: Update) -> str:
 
 
 def send_reply(update: Update, text: str):
-    if not update or not getattr(update, "message", None) or not text:
-        return
-    chunk_size = 1800
-    for i in range(0, len(text), chunk_size):
-        part = text[i : i + chunk_size]
-        run_async_or_sync(update.message.reply_text(part))
+    if update and getattr(update, "message", None):
+        run_async_or_sync(update.message.reply_text(text))
 
 
-def generate_ai_reply(chat_id: str, user_text: str) -> str:
-    with history_lock:
-        past_turns = list(conversation_history.get(chat_id, []))
-
-    # Tạo phiên chat mới với lịch sử gần nhất để luôn đồng bộ và không lỗi session cũ
-    chat = ai_client.chats.create(
-        model=MODEL_NAME,
-        config={"system_instruction": SYSTEM_INSTRUCTION},
-    )
-
-    for turn in past_turns[-(MAX_TURNS * 2) :]:
-        try:
-            # Nạp ngữ cảnh nhẹ qua lịch sử nếu cần, hoặc gửi gộp ngữ cảnh gọn
-            pass
-        except Exception:
-            pass
-
-    # Xây dựng prompt có kèm lịch sử hội thoại ngắn gọn để giữ mạch ổn định
-    if past_turns:
-        recent = past_turns[-(MAX_TURNS * 2) :]
-        formatted_history = "\n".join(
-            [f"{'Người dùng' if item['role'] == 'user' else 'Trợ lý'}: {item['text']}" for item in recent]
+def get_or_create_chat(chat_id: str):
+    if chat_id not in chat_sessions:
+        chat_sessions[chat_id] = ai_client.chats.create(
+            model=MODEL_NAME,
+            config={"system_instruction": SYSTEM_INSTRUCTION},
         )
-        prompt = (
-            f"Lịch sử hội thoại gần đây:\n{formatted_history}\n\n"
-            f"Tin nhắn mới của người dùng:\n{user_text}\n\n"
-            "Hãy trả lời tiếp nối tự nhiên tin nhắn mới nhất."
-        )
-    else:
-        prompt = user_text
-
-    response = chat.send_message(prompt)
-    reply_text = (response.text or "").strip() or "Mình chưa tạo được câu trả lời, bạn thử nhắn lại nhé."
-
-    with history_lock:
-        turns = conversation_history.setdefault(chat_id, [])
-        turns.append({"role": "user", "text": user_text})
-        turns.append({"role": "model", "text": reply_text})
-        if len(turns) > MAX_TURNS * 2:
-            conversation_history[chat_id] = turns[-(MAX_TURNS * 2) :]
-
-    return reply_text
+    return chat_sessions[chat_id]
 
 
 def start(update: Update, context):
@@ -137,46 +92,15 @@ def start(update: Update, context):
     user_name = getattr(user, "display_name", None) or getattr(user, "first_name", None) or "bạn"
     send_reply(
         update,
-        f"Chào {user_name}! Mình là trợ lý AI trên Zalo (dùng {MODEL_NAME}).\n\n"
-        "Bạn có thể trò chuyện tự nhiên, hỏi đáp, giải thích hoặc lên ý tưởng liên tục như ChatGPT/Gemini.\n"
-        "• /reset : Xóa lịch sử, bắt đầu chủ đề mới\n"
-        "• /help : Xem hướng dẫn nhanh",
-    )
-
-
-def help_cmd(update: Update, context):
-    send_reply(
-        update,
-        "Hướng dẫn sử dụng:\n"
-        "- Nhắn tin bất kỳ để trò chuyện tiếp nối ngữ cảnh.\n"
-        "- Gõ /reset khi muốn đổi sang chủ đề hoàn toàn mới.\n"
-        "- Nếu câu trả lời dài, bot sẽ tự tách thành nhiều tin nhắn.",
+        f"Xin chào {user_name}! Tôi là trợ lý AI chạy tự động trên Zalo. "
+        "Bạn cứ nhắn tin bình thường để trò chuyện, hoặc gõ /reset để xóa ngữ cảnh cũ.",
     )
 
 
 def reset_chat(update: Update, context):
     chat_id = get_chat_id(update)
-    with history_lock:
-        conversation_history.pop(chat_id, None)
-    send_reply(update, "Đã xóa lịch sử cuộc trò chuyện này. Mình bắt đầu chủ đề mới nhé!")
-
-
-def _process_message_worker(update: Update, chat_id: str, user_text: str):
-    try:
-        reply_text = generate_ai_reply(chat_id, user_text)
-    except Exception as e:
-        print(f"[GEMINI ERROR] {type(e).__name__}: {e}", flush=True)
-        traceback.print_exc()
-        reply_text = (
-            "Hiện tại mình gặp chút trục trặc khi kết nối tới AI. "
-            "Bạn thử gửi lại tin nhắn sau ít giây nhé!"
-        )
-
-    try:
-        send_reply(update, reply_text)
-    except Exception as e:
-        print(f"[SEND REPLY ERROR] {type(e).__name__}: {e}", flush=True)
-        traceback.print_exc()
+    chat_sessions.pop(chat_id, None)
+    send_reply(update, "Đã xóa lịch sử hội thoại. Chúng ta bắt đầu chủ đề mới nhé!")
 
 
 def handle_message(update: Update, context):
@@ -189,17 +113,21 @@ def handle_message(update: Update, context):
 
     chat_id = get_chat_id(update)
 
-    # Chạy xử lý AI + gửi tin nhắn ở luồng riêng để webhook trả về 200 OK ngay
-    threading.Thread(
-        target=_process_message_worker,
-        args=(update, chat_id, user_text),
-        daemon=True,
-    ).start()
+    try:
+        chat = get_or_create_chat(chat_id)
+        response = chat.send_message(user_text)
+        reply_text = (response.text or "").strip() or "Mình chưa tạo được câu trả lời, bạn thử lại nhé."
+    except Exception as e:
+        print(f"[GEMINI ERROR] {type(e).__name__}: {e}", flush=True)
+        reply_text = f"Lỗi khi gọi AI: {e}"
+
+    chunk_size = 1800
+    for i in range(0, len(reply_text), chunk_size):
+        send_reply(update, reply_text[i : i + chunk_size])
 
 
 dispatcher = Dispatcher(bot, None, workers=0)
 dispatcher.add_handler(CommandHandler("start", start))
-dispatcher.add_handler(CommandHandler("help", help_cmd))
 dispatcher.add_handler(CommandHandler("reset", reset_chat))
 dispatcher.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
