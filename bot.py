@@ -4,8 +4,8 @@ from google import genai
 from zalo_bot import Bot, Update
 from zalo_bot.ext import Dispatcher, CommandHandler, MessageHandler, filters
 
-ZALO_TOKEN = os.environ.get("1649408755333215281:BYvWfjkPakWJLAhDlRJSHVNsXTaRvWRSHPxiFgtmqEVIRlmkXkakMRyOrovxyGoN")
-GEMINI_KEY = os.environ.get("AIzaSyB0u_CiuQiLJyggHrieC5F_fLeHHL7mW4c")
+ZALO_TOKEN = os.environ.get("ZALO_BOT_TOKEN")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # Ví dụ: https://ten-bot-cua-ban.onrender.com/webhook
 
 if not ZALO_TOKEN:
