@@ -1,6 +1,7 @@
 flask
 gunicorn
 requests
+pillow
 python-zalo-bot
 google-genai
 pypdf
