@@ -35,7 +35,7 @@ MODELS_AUTO = [
 MAX_HISTORY_TURNS = 20
 
 SYSTEM_INSTRUCTION = (
-    "Bạn là trợ lý AI trên Zalo, trò chuyện tự nhiên, rõ ràng và hữu ích như ChatGPT/Gemini. "
+    "Bạn là trợ lý AI trên Zalo, trò chuyện tự nhiên, rõ ràng và hữu ích. "
     "Trả lời mạch lạc, vừa đủ đọc trên điện thoại, giữ đúng ngữ cảnh hội thoại hiện tại."
 )
 
