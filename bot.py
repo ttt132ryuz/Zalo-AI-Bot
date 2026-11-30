@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import os
+import re
 import threading
 import time
 import traceback
@@ -26,12 +27,26 @@ ai_client = genai.Client(api_key=GEMINI_KEY)
 MODEL_NAME = "gemini-2.5-flash"
 
 SYSTEM_INSTRUCTION = (
-    "Bạn là trợ lý AI hữu ích trên Zalo. Trả lời rõ ràng, tự nhiên, "
-    "ngắn gọn vừa đủ đọc trên điện thoại và giữ mạch hội thoại theo lịch sử."
+    "Bạn là một trợ lý AI thông minh, thân thiện và hữu ích trên Zalo, "
+    "trò chuyện tự nhiên như ChatGPT hoặc Gemini. "
+    "Nguyên tắc trả lời:\n"
+    "1. Trả lời rõ ràng, có chiều sâu, đi thẳng vào trọng tâm nhưng vẫn giải thích dễ hiểu.\n"
+    "2. Giữ mạch hội thoại xuyên suốt các tin nhắn trước đó; nếu câu hỏi còn mơ hồ thì hỏi lại ngắn gọn để làm rõ.\n"
+    "3. Không dùng ký tự Markdown thô như **, ##, ### hay dấu ``` bao quanh code vì ứng dụng Zalo hiển thị văn bản thuần; "
+    "hãy dùng xuống dòng, dấu gạch đầu dòng '-' hoặc đánh số '1.' để trình bày sạch đẹp.\n"
+    "4. Khi người dùng hỏi có biết họ không, hãy nói rõ là bạn chỉ nhớ những gì đã trao đổi trong đoạn chat này "
+    "chứ không tự truy cập tài khoản cá nhân bên ngoài nếu họ chưa cung cấp."
 )
 
 chat_sessions = {}
 app = Flask(__name__)
+
+
+def clean_for_zalo(text: str) -> str:
+    """Làm sạch các ký tự Markdown thô để hiển thị gọn trên Zalo."""
+    cleaned = text.replace("**", "").replace("__", "").replace("```", "")
+    cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
+    return cleaned.strip()
 
 
 def run_async_or_sync(value):
@@ -41,7 +56,6 @@ def run_async_or_sync(value):
         except RuntimeError:
             loop = None
         if loop and loop.is_running():
-            # Nếu đang ở event loop khác thì chạy trong thread riêng
             result_box = {}
             err_box = {}
 
@@ -61,8 +75,21 @@ def run_async_or_sync(value):
     return value
 
 
+def get_chat_id(update: Update) -> str:
+    msg = getattr(update, "message", None)
+    chat = getattr(msg, "chat", None) if msg else None
+    if chat is not None and getattr(chat, "id", None) is not None:
+        return str(chat.id)
+
+    user = getattr(update, "effective_user", None) or getattr(msg, "from_user", None)
+    if user is not None and getattr(user, "id", None) is not None:
+        return str(user.id)
+
+    return "default"
+
+
 def send_reply(update: Update, text: str):
-    if update and update.message:
+    if update and getattr(update, "message", None):
         run_async_or_sync(update.message.reply_text(text))
 
 
@@ -76,41 +103,40 @@ def get_or_create_chat(chat_id: str):
 
 
 def start(update: Update, context):
-    user_name = (
-        update.effective_user.display_name
-        if update.effective_user and update.effective_user.display_name
-        else "bạn"
-    )
+    user = getattr(update, "effective_user", None)
+    user_name = getattr(user, "display_name", None) or getattr(user, "first_name", None) or "bạn"
     send_reply(
         update,
-        f"Xin chào {user_name}! Tôi là trợ lý AI chạy tự động trên Zalo. "
-        "Bạn cứ nhắn tin bình thường để trò chuyện, hoặc gõ /reset để xóa ngữ cảnh cũ.",
+        f"Chào {user_name}! Mình là trợ lý AI trên Zalo.\n"
+        "Bạn có thể hỏi đáp, nhờ giải thích, viết code, lên ý tưởng hoặc trò chuyện tiếp nối như ChatGPT/Gemini.\n"
+        "Gõ /reset nếu muốn bắt đầu một cuộc trò chuyện mới hoàn toàn nhé.",
     )
 
 
 def reset_chat(update: Update, context):
-    chat_id = str(update.effective_chat.id) if update and update.effective_chat else "default"
+    chat_id = get_chat_id(update)
     chat_sessions.pop(chat_id, None)
-    send_reply(update, "Đã xóa lịch sử hội thoại. Chúng ta bắt đầu chủ đề mới nhé!")
+    send_reply(update, "Đã làm mới cuộc trò chuyện. Bạn muốn trao đổi chủ đề gì tiếp theo?")
 
 
 def handle_message(update: Update, context):
-    if not update or not update.message or not update.message.text:
+    if not update or not getattr(update, "message", None) or not getattr(update.message, "text", None):
         return
 
     user_text = update.message.text.strip()
     if not user_text:
         return
 
-    chat_id = str(update.effective_chat.id) if update.effective_chat else "default"
+    chat_id = get_chat_id(update)
 
     try:
         chat = get_or_create_chat(chat_id)
         response = chat.send_message(user_text)
-        reply_text = (response.text or "").strip() or "Mình chưa tạo được câu trả lời, bạn thử lại nhé."
+        raw_reply = (response.text or "").strip()
+        reply_text = clean_for_zalo(raw_reply) if raw_reply else "Mình chưa tạo được câu trả lời, bạn thử gửi lại nhé."
     except Exception as e:
         print(f"[GEMINI ERROR] {type(e).__name__}: {e}", flush=True)
-        reply_text = f"Lỗi khi gọi AI: {e}"
+        reply_text = f"Xin lỗi, lúc này mình gặp sự cố khi kết nối AI: {e}"
 
     chunk_size = 1800
     for i in range(0, len(reply_text), chunk_size):
@@ -127,7 +153,7 @@ def register_webhook_with_retry(url: str, secret_token: str, retries: int = 3, t
     if not url:
         return False, "Chưa cấu hình biến môi trường WEBHOOK_URL"
 
-    api_url = f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/setWebhook"
+    api_url = f"[https://bot-api.zaloplatforms.com/bot](https://bot-api.zaloplatforms.com/bot){ZALO_TOKEN}/setWebhook"
     payload = {"url": url, "secret_token": secret_token}
     last_error = ""
 
