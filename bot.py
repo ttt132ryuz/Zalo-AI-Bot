@@ -23,7 +23,7 @@ if not GEMINI_KEY:
 
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.8-flash"
 
 SYSTEM_INSTRUCTION = (
     "Bạn là trợ lý AI thông minh, thân thiện và hữu ích trên Zalo, "
