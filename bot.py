@@ -2,7 +2,7 @@ import asyncio
 import inspect
 import io
 import os
-import tempfile
+import re
 import threading
 import time
 import traceback
@@ -10,6 +10,7 @@ import requests
 from flask import Flask, request
 from google import genai
 from google.genai import types
+from PIL import Image
 from zalo_bot import Bot, Update
 from zalo_bot.ext import Dispatcher, CommandHandler, MessageHandler, filters
 
@@ -27,34 +28,31 @@ if not GEMINI_KEY:
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
 
-# Giữ nguyên cấu hình model như bản đang chạy, có thể đổi qua biến môi trường GEMINI_MODELS
+# Giữ đúng chuỗi model ưu tiên của bạn và dự phòng an toàn
 MODELS_AUTO = [
     m.strip()
     for m in os.environ.get("GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-2.5-flash").split(",")
     if m.strip()
 ]
 
-# Model tạo hình ảnh (tự thử lần lượt nếu model đầu không khả dụng)
-IMAGE_MODELS_AUTO = [
+# Model tạo ảnh (ưu tiên cấu hình qua env, mặc định gemini-2.5-flash-image)
+IMAGE_MODELS = [
     m.strip()
     for m in os.environ.get("GEMINI_IMAGE_MODELS", "gemini-2.5-flash-image,imagen-3.0-generate-002").split(",")
     if m.strip()
 ]
 
-MAX_HISTORY_TURNS = 20
+MAX_HISTORY_TURNS = 24
 
 SYSTEM_INSTRUCTION = (
-    "Bạn là trợ lý AI cá nhân trên Zalo, thông minh và toàn diện như Gemini. "
-    "Nhiệm vụ của bạn: đọc/viết tài liệu, giải bài tập chi tiết từng bước, giải thích khái niệm, "
-    "hướng dẫn thực hành, phân tích hình ảnh và hỗ trợ tạo hình ảnh khi người dùng yêu cầu. "
-    "Trình bày rõ ràng, mạch lạc, dễ đọc trên điện thoại, giữ đúng ngữ cảnh cuộc trò chuyện."
+    "Bạn là trợ lý AI toàn diện trên Zalo, hoạt động thông minh như Gemini. "
+    "Hãy chủ động phân tích yêu cầu, giải bài tập, giải thích kỹ thuật, hướng dẫn từng bước, "
+    "soạn thảo tài liệu/báo cáo/code rõ ràng, và sử dụng thông tin tra cứu Google khi cần độ chính xác cập nhật. "
+    "Trình bày mạch lạc, dễ đọc trên điện thoại Zalo, giữ đúng mạch hội thoại hiện tại."
 )
 
-# Lưu lịch sử hội thoại theo chat_id: [{"role": "user"|"model", "text": "..."}]
+# Lưu lịch sử hội thoại theo chat_id: list các dict {"role": "user"|"model", "text": "..."}
 conversation_history = {}
-# Lưu dữ liệu raw request mới nhất theo chat_id để trích xuất ảnh/tệp nếu SDK không bóc tách hết
-latest_raw_payloads = {}
-
 app = Flask(__name__)
 
 
@@ -84,8 +82,8 @@ def run_async_or_sync(value):
     return value
 
 
-def get_chat_id(update: Update, raw_data: dict | None = None) -> str:
-    msg = getattr(update, "message", None) if update else None
+def get_chat_id(update: Update) -> str:
+    msg = getattr(update, "message", None)
     chat = getattr(msg, "chat", None) if msg else None
     if chat is not None and getattr(chat, "id", None) is not None:
         return str(chat.id)
@@ -94,197 +92,161 @@ def get_chat_id(update: Update, raw_data: dict | None = None) -> str:
     if user is not None and getattr(user, "id", None) is not None:
         return str(user.id)
 
-    if isinstance(raw_data, dict):
-        result = raw_data.get("result") or raw_data.get("message") or raw_data
-        if isinstance(result, dict):
-            for path in [
-                ("chat", "id"),
-                ("from", "id"),
-                ("sender", "id"),
-                ("user", "id"),
-            ]:
-                cur = result
-                ok = True
-                for k in path:
-                    if isinstance(cur, dict) and k in cur:
-                        cur = cur[k]
-                    else:
-                        ok = False
-                        break
-                if ok and cur is not None:
-                    return str(cur)
-
     return "default"
 
 
-def send_reply_text(update: Update, text: str, chat_id: str | None = None):
-    chunk_size = 1800
-    for i in range(0, len(text), chunk_size):
-        chunk = text[i : i + chunk_size]
-        if update and getattr(update, "message", None):
-            try:
-                run_async_or_sync(update.message.reply_text(chunk))
-                continue
-            except Exception as e:
-                print(f"[REPLY_TEXT FALLBACK] {e}", flush=True)
-
-        if chat_id and chat_id != "default":
-            try:
-                resp = requests.post(
-                    f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/sendMessage",
-                    json={"chat_id": chat_id, "text": chunk},
-                    timeout=20,
-                )
-                if not resp.ok:
-                    print(f"[SEND_MESSAGE HTTP FAIL] {resp.status_code}: {resp.text}", flush=True)
-            except Exception as e:
-                print(f"[SEND_MESSAGE ERR] {e}", flush=True)
+def send_text_chunked(update: Update, text: str, chunk_size: int = 1800):
+    if not update or not getattr(update, "message", None) or not text:
+        return
+    clean = text.strip()
+    if not clean:
+        return
+    for i in range(0, len(clean), chunk_size):
+        run_async_or_sync(update.message.reply_text(clean[i : i + chunk_size]))
 
 
-def send_reply_photo(update: Update, image_bytes: bytes, caption: str = "", chat_id: str | None = None):
-    # 1. Thử qua SDK nếu có send_photo
-    if hasattr(bot, "send_photo") and chat_id and chat_id != "default":
+def send_photo_to_zalo(update: Update, image_bytes: bytes, caption: str = "") -> bool:
+    """Gửi ảnh lên Zalo qua SDK hoặc HTTP API sendPhoto."""
+    chat_id = get_chat_id(update)
+    msg = getattr(update, "message", None)
+
+    # Chuẩn hóa ảnh về JPEG gọn nhẹ, đảm bảo hợp lệ
+    try:
+        pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        buf = io.BytesIO()
+        pil_img.save(buf, format="JPEG", quality=88)
+        jpeg_bytes = buf.getvalue()
+    except Exception:
+        jpeg_bytes = image_bytes
+
+    # 1. Thử qua SDK nếu có reply_photo hoặc send_photo
+    if msg and hasattr(msg, "reply_photo"):
         try:
-            res = bot.send_photo(chat_id=chat_id, photo=io.BytesIO(image_bytes), caption=caption[:200])
+            res = msg.reply_photo(photo=io.BytesIO(jpeg_bytes), caption=caption[:500] if caption else None)
             run_async_or_sync(res)
             return True
         except Exception as e:
-            print(f"[SDK SEND_PHOTO ERR] {e}", flush=True)
+            print(f"[SDK reply_photo fallback] {e}", flush=True)
 
-    # 2. Gọi trực tiếp HTTP API sendPhoto của Zalo Bot Platform (multipart/form-data)
-    target_chat = chat_id
-    if not target_chat or target_chat == "default":
-        msg = getattr(update, "message", None)
-        chat = getattr(msg, "chat", None) if msg else None
-        if chat and getattr(chat, "id", None):
-            target_chat = str(chat.id)
-
-    if target_chat and target_chat != "default":
+    # 2. Thử qua HTTP API chuẩn của Zalo Bot Platform
+    if chat_id != "default":
+        api_url = f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/sendPhoto"
         try:
-            files = {"photo": ("generated_image.png", io.BytesIO(image_bytes), "image/png")}
-            data = {"chat_id": target_chat}
+            files = {"photo": ("image.jpg", jpeg_bytes, "image/jpeg")}
+            data = {"chat_id": chat_id}
             if caption:
-                data["caption"] = caption[:200]
-            resp = requests.post(
-                f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/sendPhoto",
-                data=data,
-                files=files,
-                timeout=30,
-            )
+                data["caption"] = caption[:500]
+            resp = requests.post(api_url, data=data, files=files, timeout=30)
             if resp.ok:
                 return True
-            print(f"[HTTP SEND_PHOTO FAIL] {resp.status_code}: {resp.text}", flush=True)
+            print(f"[sendPhoto HTTP failed] {resp.status_code} {resp.text}", flush=True)
         except Exception as e:
-            print(f"[HTTP SEND_PHOTO ERR] {e}", flush=True)
+            print(f"[sendPhoto HTTP error] {e}", flush=True)
 
     return False
 
 
-def extract_image_urls(update: Update, raw_data: dict | None) -> list[str]:
-    urls = []
+def send_document_to_zalo(update: Update, filename: str, content_text: str, caption: str = "") -> bool:
+    """Gửi file tài liệu/code/bài tập lên Zalo qua HTTP API sendFile (nếu hỗ trợ)."""
+    chat_id = get_chat_id(update)
+    if chat_id == "default":
+        return False
 
-    def _collect_from_obj(obj):
-        if obj is None:
-            return
-        if isinstance(obj, dict):
-            for key in ("url", "photo_url", "image_url", "file_url", "thumb_url", "download_url"):
-                val = obj.get(key)
-                if isinstance(val, str) and val.startswith(("http://", "https://")):
-                    urls.append(val)
-            for v in obj.values():
-                _collect_from_obj(v)
-        elif isinstance(obj, (list, tuple)):
-            for item in obj:
-                _collect_from_obj(item)
-        else:
-            for attr in ("url", "file_url", "image_url", "photo_url"):
-                val = getattr(obj, attr, None)
-                if isinstance(val, str) and val.startswith(("http://", "https://")):
-                    urls.append(val)
-
-    msg = getattr(update, "message", None) if update else None
-    if msg:
-        for attr in ("photo", "photos", "images", "image", "attachments", "document", "file"):
-            _collect_from_obj(getattr(msg, attr, None))
-
-    if isinstance(raw_data, dict):
-        _collect_from_obj(raw_data)
-
-    # Khử trùng lặp giữ thứ tự
-    seen = set()
-    unique_urls = []
-    for u in urls:
-        if u not in seen:
-            seen.add(u)
-            unique_urls.append(u)
-    return unique_urls
-
-
-def download_image_bytes(url: str) -> tuple[bytes | None, str]:
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename) or "tai_lieu.txt"
+    api_url = f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/sendFile"
     try:
-        headers = {"Authorization": f"Bearer {ZALO_TOKEN}"} if "zalo" in url else {}
-        resp = requests.get(url, headers=headers, timeout=20)
-        if not resp.ok:
-            resp = requests.get(url, timeout=20)
-        if resp.ok and resp.content:
-            content_type = resp.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
-            if not content_type.startswith("image/"):
-                content_type = "image/jpeg"
-            return resp.content, content_type
+        files = {"file": (safe_name, content_text.encode("utf-8"), "text/plain; charset=utf-8")}
+        data = {"chat_id": chat_id}
+        if caption:
+            data["caption"] = caption[:500]
+        resp = requests.post(api_url, data=data, files=files, timeout=30)
+        return resp.ok
     except Exception as e:
-        print(f"[DOWNLOAD IMAGE ERR] {url} -> {e}", flush=True)
-    return None, "image/jpeg"
+        print(f"[sendFile error] {e}", flush=True)
+        return False
+
+
+def download_incoming_photo(update: Update) -> bytes | None:
+    """Lấy bytes của ảnh người dùng gửi tới bot Zalo."""
+    msg = getattr(update, "message", None)
+    if not msg:
+        return None
+
+    photos = getattr(msg, "photo", None)
+    target = None
+    if isinstance(photos, list) and photos:
+        target = photos[-1]  # Lấy ảnh độ phân giải cao nhất
+    elif photos is not None:
+        target = photos
+
+    if target is None:
+        return None
+
+    # Trường hợp URL trực tiếp
+    url = getattr(target, "url", None) or getattr(target, "file_url", None)
+    if isinstance(url, str) and url.startswith("http"):
+        try:
+            r = requests.get(url, timeout=20)
+            if r.ok:
+                return r.content
+        except Exception as e:
+            print(f"[Download photo URL error] {e}", flush=True)
+
+    # Trường hợp qua file_id / get_file
+    file_id = getattr(target, "file_id", None)
+    if file_id and hasattr(bot, "get_file"):
+        try:
+            f_obj = run_async_or_sync(bot.get_file(file_id))
+            f_url = getattr(f_obj, "file_path", None) or getattr(f_obj, "url", None)
+            if isinstance(f_url, str) and f_url.startswith("http"):
+                r = requests.get(f_url, timeout=20)
+                if r.ok:
+                    return r.content
+            if hasattr(f_obj, "download_as_bytearray"):
+                return bytes(run_async_or_sync(f_obj.download_as_bytearray()))
+        except Exception as e:
+            print(f"[bot.get_file error] {e}", flush=True)
+
+    return None
 
 
 def is_image_generation_request(text: str) -> bool:
     t = text.lower().strip()
-    triggers = (
-        "tạo ảnh",
-        "vẽ ảnh",
-        "sinh ảnh",
-        "tạo hình",
-        "vẽ hình",
-        "minh họa",
-        "generate image",
-        "draw ",
-        "create an image",
-        "make an image",
-    )
-    return any(k in t for k in triggers)
+    # Tránh nhầm với "phân tích ảnh / đọc ảnh / giải thích ảnh" khi đã có ảnh đính kèm
+    if any(k in t for k in ["đọc ảnh", "phân tích ảnh", "ảnh này", "hình này", "trong ảnh"]):
+        return False
+    patterns = [
+        r"\b(tạo|vẽ|sinh|thiết kế|render)\s+(hình|ảnh|minh họa|logo|poster|tranh)\b",
+        r"\b(generate|draw|create)\s+(an?\s+)?(image|picture|photo|illustration)\b",
+    ]
+    return any(re.search(p, t) for p in patterns)
 
 
 def generate_image_with_gemini(prompt: str) -> tuple[bytes | None, str]:
+    """Sinh ảnh bằng model Gemini image, trả về (image_bytes, error_msg)."""
     last_err = ""
-    for img_model in IMAGE_MODELS_AUTO:
+    for img_model in IMAGE_MODELS:
         try:
-            if "imagen" in img_model.lower():
-                result = ai_client.models.generate_images(
-                    model=img_model,
-                    prompt=prompt,
-                    config=types.GenerateImagesConfig(number_of_images=1),
-                )
-                generated = getattr(result, "generated_images", None) or []
-                if generated and getattr(generated[0], "image", None):
-                    img_bytes = getattr(generated[0].image, "image_bytes", None)
-                    if img_bytes:
-                        return img_bytes, f"Đã tạo ảnh bằng {img_model}"
-            else:
-                response = ai_client.models.generate_content(
-                    model=img_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE", "TEXT"],
-                    ),
-                )
-                candidates = getattr(response, "candidates", None) or []
-                for cand in candidates:
-                    content = getattr(cand, "content", None)
-                    for part in getattr(content, "parts", None) or []:
-                        inline = getattr(part, "inline_data", None)
-                        if inline and getattr(inline, "data", None):
-                            data = inline.data
-                            if isinstance(data, bytes):
-                                return data, f"Đã tạo ảnh bằng {img_model}"
+            resp = ai_client.models.generate_content(
+                model=img_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE", "TEXT"],
+                ),
+            )
+            candidates = getattr(resp, "candidates", None) or []
+            for cand in candidates:
+                content = getattr(cand, "content", None)
+                parts = getattr(content, "parts", None) or []
+                for part in parts:
+                    inline = getattr(part, "inline_data", None)
+                    data = getattr(inline, "data", None) if inline else None
+                    if data:
+                        if isinstance(data, bytes):
+                            return data, ""
+                        if isinstance(data, str):
+                            import base64
+                            return base64.b64decode(data), ""
         except Exception as e:
             last_err = f"{img_model}: {type(e).__name__}: {e}"
             print(f"[IMAGE GEN FALLBACK] {last_err}", flush=True)
@@ -293,37 +255,48 @@ def generate_image_with_gemini(prompt: str) -> tuple[bytes | None, str]:
     return None, last_err
 
 
-def build_contents(chat_id: str, new_user_text: str, image_parts: list | None = None):
+def build_contents(chat_id: str, new_user_text: str, image_bytes: bytes | None = None):
     history = conversation_history.get(chat_id, [])
     recent = history[-MAX_HISTORY_TURNS:]
     contents = []
     for item in recent:
-        contents.append({"role": item["role"], "parts": [{"text": item["text"]}]})
+        contents.append(
+            types.Content(
+                role=item["role"],
+                parts=[types.Part.from_text(text=item["text"])],
+            )
+        )
 
-    current_parts = []
-    if image_parts:
-        current_parts.extend(image_parts)
-    current_parts.append({"text": new_user_text})
-    contents.append({"role": "user", "parts": current_parts})
+    user_parts = []
+    if image_bytes:
+        user_parts.append(types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"))
+    user_parts.append(types.Part.from_text(text=new_user_text))
+
+    contents.append(types.Content(role="user", parts=user_parts))
     return contents
 
 
-def generate_ai_reply_auto(chat_id: str, user_text: str, image_parts: list | None = None) -> str:
-    contents = build_contents(chat_id, user_text, image_parts=image_parts)
+def generate_ai_reply_auto(chat_id: str, user_text: str, image_bytes: bytes | None = None) -> str:
+    """Gọi chuỗi model ưu tiên kèm Google Search Grounding; tự fallback nếu lỗi."""
+    contents = build_contents(chat_id, user_text, image_bytes=image_bytes)
     last_err = None
 
     for model_name in MODELS_AUTO:
         try:
+            config = types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                tools=[{"google_search": {}}],
+            )
             response = ai_client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={"system_instruction": SYSTEM_INSTRUCTION},
+                config=config,
             )
             reply_text = (getattr(response, "text", None) or "").strip()
             if reply_text:
+                summary_for_mem = user_text + (" [Đã gửi kèm 1 hình ảnh]" if image_bytes else "")
                 history = conversation_history.setdefault(chat_id, [])
-                logged_user_text = user_text if not image_parts else f"[Có gửi ảnh] {user_text}"
-                history.append({"role": "user", "text": logged_user_text})
+                history.append({"role": "user", "text": summary_for_mem})
                 history.append({"role": "model", "text": reply_text})
                 if len(history) > MAX_HISTORY_TURNS * 2:
                     conversation_history[chat_id] = history[-MAX_HISTORY_TURNS * 2 :]
@@ -340,107 +313,109 @@ def generate_ai_reply_auto(chat_id: str, user_text: str, image_parts: list | Non
 
 
 def start(update: Update, context):
-    raw_data = latest_raw_payloads.get(get_chat_id(update))
-    chat_id = get_chat_id(update, raw_data)
     user = getattr(update, "effective_user", None)
     user_name = getattr(user, "display_name", None) or getattr(user, "first_name", None) or "bạn"
-    send_reply_text(
+    send_text_chunked(
         update,
-        f"Xin chào {user_name}! Tôi là trợ lý AI giống Gemini trên Zalo.\n"
-        "- Trò chuyện, giải bài tập, viết/tóm tắt tài liệu, giải thích & hướng dẫn\n"
-        "- Gửi ảnh để tôi phân tích/tra cứu/giải bài trong ảnh\n"
-        "- Nhắn 'tạo ảnh ...' hoặc '/anh ...' để tạo và gửi hình ảnh\n"
-        "- Gõ /reset để xóa ngữ cảnh hội thoại cũ.",
-        chat_id=chat_id,
+        f"Xin chào {user_name}! Tôi là trợ lý AI trên Zalo (hỗ trợ trò chuyện liên tục, "
+        "tra cứu Google, phân tích & tạo hình ảnh, giải bài tập, viết/xuất tài liệu).\n"
+        "• Nhắn tin bình thường để hỏi đáp, giải bài, viết tài liệu hoặc tra cứu.\n"
+        "• Gửi kèm ảnh để phân tích/giải bài trong ảnh.\n"
+        "• Nhắn 'vẽ/tạo ảnh ...' để tạo hình ảnh và gửi lên Zalo.\n"
+        "• Gõ /file ten_file.md | nội dung hoặc yêu cầu xuất tài liệu.\n"
+        "• Gõ /reset để xóa ngữ cảnh hội thoại.",
     )
 
 
 def reset_chat(update: Update, context):
-    raw_data = latest_raw_payloads.get(get_chat_id(update))
-    chat_id = get_chat_id(update, raw_data)
+    chat_id = get_chat_id(update)
     conversation_history.pop(chat_id, None)
-    send_reply_text(update, "Đã xóa lịch sử trò chuyện. Bắt đầu chủ đề mới nhé!", chat_id=chat_id)
+    send_text_chunked(update, "Đã xóa lịch sử trò chuyện. Bắt đầu chủ đề mới nhé!")
 
 
-def draw_command(update: Update, context):
-    raw_data = latest_raw_payloads.get(get_chat_id(update))
-    chat_id = get_chat_id(update, raw_data)
-    args = getattr(context, "args", None) or []
-    prompt = " ".join(args).strip()
-    if not prompt:
-        send_reply_text(update, "Hãy nhập mô tả ảnh sau lệnh. Ví dụ: /anh con mèo robot phong cách 3D", chat_id=chat_id)
+def make_doc_command(update: Update, context):
+    """Lệnh /file ten_file.txt | yêu cầu hoặc nội dung tài liệu."""
+    raw = (getattr(update.message, "text", "") or "").replace("/file", "", 1).strip()
+    if "|" in raw:
+        fname, prompt_or_body = raw.split("|", 1)
+        fname = fname.strip() or "tai_lieu.md"
+        prompt_or_body = prompt_or_body.strip()
+    else:
+        fname = "tai_lieu.md"
+        prompt_or_body = raw
+
+    if not prompt_or_body:
+        send_text_chunked(update, "Cách dùng: /file bao_cao.md | Viết dàn ý báo cáo hệ thống tưới tự động")
         return
 
-    img_bytes, info = generate_image_with_gemini(prompt)
-    if img_bytes:
-        sent = send_reply_photo(update, img_bytes, caption=prompt[:180], chat_id=chat_id)
-        if not sent:
-            send_reply_text(
-                update,
-                f"{info}, nhưng hiện kênh gửi ảnh trực tiếp của Zalo chưa nhận tệp từ bot. Mô tả chi tiết: {prompt}",
-                chat_id=chat_id,
-            )
+    chat_id = get_chat_id(update)
+    doc_prompt = (
+        f"Hãy soạn thảo tài liệu hoàn chỉnh, rõ ràng, có cấu trúc cho yêu cầu sau:\n{prompt_or_body}"
+    )
+    doc_content = generate_ai_reply_auto(chat_id, doc_prompt)
+    sent_file = send_document_to_zalo(update, fname, doc_content, caption=f"Tài liệu: {fname}")
+    if sent_file:
+        send_text_chunked(update, f"Đã gửi file {fname} lên Zalo.")
     else:
-        fallback_text = generate_ai_reply_auto(
-            chat_id,
-            f"Mô tả chi tiết bố cục, màu sắc, phong cách để vẽ hình ảnh sau: {prompt}",
-        )
-        send_reply_text(
-            update,
-            f"Chưa sinh được ảnh trực tiếp ({info}). Dưới đây là bản mô tả chi tiết cho bạn:\n\n{fallback_text}",
-            chat_id=chat_id,
-        )
+        send_text_chunked(update, f"📄 [{fname}]\n\n{doc_content}")
 
 
 def handle_message(update: Update, context):
-    if not update:
-        return
-
-    raw_data = latest_raw_payloads.get(get_chat_id(update))
-    chat_id = get_chat_id(update, raw_data)
-
     msg = getattr(update, "message", None)
-    raw_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
-
-    image_urls = extract_image_urls(update, raw_data)
-    image_parts = []
-    for url in image_urls[:2]:
-        img_bytes, mime = download_image_bytes(url)
-        if img_bytes:
-            image_parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
-
-    if not raw_text and not image_parts:
+    if not msg:
         return
 
-    # Nếu người dùng yêu cầu tạo ảnh (và không kèm ảnh gốc cần chỉnh sửa)
-    if not image_parts and raw_text and is_image_generation_request(raw_text):
-        img_bytes, info = generate_image_with_gemini(raw_text)
+    user_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+    image_bytes = download_incoming_photo(update)
+
+    if not user_text and not image_bytes:
+        return
+
+    if not user_text and image_bytes:
+        user_text = "Hãy phân tích, mô tả chi tiết và giải đáp nội dung có trong hình ảnh này."
+
+    chat_id = get_chat_id(update)
+
+    # Nếu người dùng yêu cầu tạo/vẽ ảnh
+    if not image_bytes and is_image_generation_request(user_text):
+        img_bytes, img_err = generate_image_with_gemini(user_text)
         if img_bytes:
-            sent = send_reply_photo(update, img_bytes, caption=raw_text[:180], chat_id=chat_id)
-            if sent:
+            ok = send_photo_to_zalo(update, img_bytes, caption=user_text[:200])
+            if ok:
                 history = conversation_history.setdefault(chat_id, [])
-                history.append({"role": "user", "text": raw_text})
-                history.append({"role": "model", "text": f"[Đã gửi hình ảnh cho yêu cầu: {raw_text}]"})
+                history.append({"role": "user", "text": user_text})
+                history.append({"role": "model", "text": f"[Đã tạo và gửi hình ảnh cho yêu cầu: {user_text}]"})
                 return
-            send_reply_text(
+            send_text_chunked(
                 update,
-                f"{info}, nhưng chưa gửi được tệp ảnh trực tiếp lên Zalo. Tôi sẽ mô tả chi tiết thay thế.",
-                chat_id=chat_id,
+                "Mình đã tạo xong hình ảnh nhưng việc gửi ảnh lên Zalo gặp lỗi. Mình sẽ trả lời mô tả chi tiết thay thế nhé:",
             )
+        else:
+            print(f"[IMAGE GEN FAILED] {img_err}", flush=True)
+            # Fallback sang trả lời văn bản/hướng dẫn chi tiết nếu model ảnh chưa khả dụng
+            user_text_fallback = (
+                f"Người dùng yêu cầu tạo hình ảnh: '{user_text}'. "
+                "Hãy mô tả chi tiết bố cục, phong cách, màu sắc và prompt gợi ý để tạo ảnh, đồng thời thông báo nhẹ nhàng rằng tính năng tạo ảnh trực tiếp đang dự phòng."
+            )
+            reply_text = generate_ai_reply_auto(chat_id, user_text_fallback)
+            send_text_chunked(update, reply_text)
+            return
 
-    prompt_text = raw_text if raw_text else (
-        "Hãy phân tích chi tiết hình ảnh này: mô tả nội dung, đọc chữ/số liệu/bài tập nếu có và giải thích rõ ràng."
-    )
+    # Trả lời tổng hợp (giải bài tập, viết tài liệu, hướng dẫn, tra cứu Google, phân tích ảnh)
+    reply_text = generate_ai_reply_auto(chat_id, user_text, image_bytes=image_bytes)
 
-    reply_text = generate_ai_reply_auto(chat_id, prompt_text, image_parts=image_parts or None)
-    send_reply_text(update, reply_text, chat_id=chat_id)
+    # Nếu người dùng yêu cầu xuất/lưu thành file tài liệu thì thử gửi kèm file
+    if any(k in user_text.lower() for k in ["xuất file", "tạo file", "lưu thành file", "file word", "file pdf", "file md"]):
+        send_document_to_zalo(update, "tai_lieu_ai.md", reply_text, caption="Tài liệu đã soạn")
+
+    send_text_chunked(update, reply_text)
 
 
 dispatcher = Dispatcher(bot, None, workers=0)
 dispatcher.add_handler(CommandHandler("start", start))
 dispatcher.add_handler(CommandHandler("reset", reset_chat))
-dispatcher.add_handler(CommandHandler("anh", draw_command))
-dispatcher.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+dispatcher.add_handler(CommandHandler("file", make_doc_command))
+dispatcher.add_handler(MessageHandler(filters.ALL, handle_message))
 
 
 def register_webhook_with_retry(url: str, secret_token: str, retries: int = 3, timeout: int = 30):
@@ -465,7 +440,7 @@ def register_webhook_with_retry(url: str, secret_token: str, retries: int = 3, t
 
 @app.route("/", methods=["GET"])
 def index():
-    return "Zalo Gemini-like AI Bot is running!", 200
+    return "Zalo AI Bot (Gemini-like) is running!", 200
 
 
 @app.route("/webhook", methods=["POST"])
@@ -477,8 +452,6 @@ def webhook():
 
         update = Update.de_json(data, bot)
         if update is not None:
-            cid = get_chat_id(update, data)
-            latest_raw_payloads[cid] = data
             run_async_or_sync(dispatcher.process_update(update))
         return "ok", 200
     except Exception as e:
