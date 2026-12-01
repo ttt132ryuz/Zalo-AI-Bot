@@ -5,7 +5,6 @@ import re
 import threading
 import time
 import traceback
-from urllib.parse import quote
 import requests
 from flask import Flask, request
 from google import genai
@@ -53,8 +52,7 @@ SYSTEM_INSTRUCTION = (
     "2. Trả lời trực tiếp vào trọng tâm, KHÔNG dài dòng, lan man hay mở đầu rườm rà.\n"
     "3. Câu hỏi đơn giản trả lời ngắn gọn, súc tích; nhiệm vụ khó giải quyết rõ ràng, đủ ý nhưng gọn.\n"
     "4. Quan sát và học cách nói chuyện, cách xưng hô, sắc thái vui vẻ của các thành viên trong nhóm "
-    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm.\n"
-    "5. KHÔNG BAO GIỜ tự bịa hoặc đoán link/mã video/URL. Khi cần đưa link, chỉ dùng link lấy được từ kết quả tra cứu thực tế và đã xác minh hoạt động."
+    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm."
 )
 
 # Lưu đầy đủ lịch sử theo chat_id: chat_id -> {"updated_at": float, "history": [...]}
@@ -85,63 +83,6 @@ def is_complex_task(text: str) -> bool:
         "chứng minh", "tối ưu", "viết giúp", "tạo script", "công thức", "mạch", "plc", "esp32",
     ]
     return any(kw in lowered for kw in hard_keywords)
-
-
-def needs_web_lookup(text: str) -> bool:
-    lowered = text.lower()
-    lookup_keywords = [
-        "tra cứu", "tìm", "link", "url", "youtube", "bài hát", "nhạc", "video",
-        "tin tức", "mới nhất", "hôm nay", "giá", "ở đâu", "website", "trang nào",
-    ]
-    return any(kw in lowered for kw in lookup_keywords)
-
-
-def is_url_active(url: str) -> bool:
-    clean_url = url.strip().rstrip(".,);!?]")
-    if not clean_url.startswith(("http://", "https://")):
-        return False
-
-    headers = {"User-Agent": "Mozilla/5.0"}
-    try:
-        # Nếu là link YouTube thì kiểm tra qua oEmbed để chắc chắn video hoạt động
-        if "youtube.com/watch" in clean_url or "youtu.be/" in clean_url or "youtube.com/shorts/" in clean_url:
-            oembed_url = f"https://www.youtube.com/oembed?url={quote(clean_url, safe='')}&format=json"
-            r = requests.get(oembed_url, headers=headers, timeout=6)
-            return r.status_code == 200
-
-        r = requests.head(clean_url, headers=headers, allow_redirects=True, timeout=6)
-        if r.status_code < 400:
-            return True
-        if r.status_code in (403, 405):
-            r_get = requests.get(clean_url, headers=headers, allow_redirects=True, timeout=6, stream=True)
-            return r_get.status_code < 400
-        return False
-    except Exception:
-        return False
-
-
-def filter_active_links_in_text(text: str) -> str:
-    urls = re.findall(r"https?://[^\s<>\"']+", text)
-    if not urls:
-        return text
-
-    result_text = text
-    verified_urls = []
-    for raw_url in urls:
-        clean_url = raw_url.rstrip(".,);!?]")
-        if is_url_active(clean_url):
-            verified_urls.append(clean_url)
-        else:
-            result_text = result_text.replace(raw_url, "")
-
-    # Dọn dẹp khoảng trắng thừa sau khi xóa link chết
-    result_text = re.sub(r"[ \t]{2,}", " ", result_text)
-    result_text = re.sub(r"\n{3,}", "\n\n", result_text).strip()
-
-    if not verified_urls and ("http://" in text or "https://" in text):
-        if not result_text:
-            return "Không tìm thấy link nào đang hoạt động cho yêu cầu này."
-    return result_text
 
 
 def get_or_init_state(chat_id: str) -> dict:
@@ -233,24 +174,17 @@ def generate_ai_reply_auto(chat_id: str, user_text: str) -> str:
     state = get_or_init_state(chat_id)
     contents = build_contents(state, user_text)
     candidate_models = MODELS_HARD if is_complex_task(user_text) else MODELS_LIGHT
-    use_search = needs_web_lookup(user_text)
     last_err = None
 
     for model_name in candidate_models:
         try:
-            cfg = {"system_instruction": SYSTEM_INSTRUCTION}
-            if use_search:
-                cfg["tools"] = [{"google_search": {}}]
-
             response = ai_client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=cfg,
+                config={"system_instruction": SYSTEM_INSTRUCTION},
             )
             raw_text = (getattr(response, "text", None) or "").strip()
             reply_text = sanitize_reply(raw_text)
-            if use_search:
-                reply_text = filter_active_links_in_text(reply_text)
             if reply_text:
                 history = state["history"]
                 history.append({"role": "user", "text": user_text})
