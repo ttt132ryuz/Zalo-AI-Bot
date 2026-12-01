@@ -21,7 +21,7 @@ if not ZALO_TOKEN:
 if not GEMINI_KEY:
     raise ValueError("Thiếu biến môi trường GEMINI_API_KEY")
 
-BOT_NAME = os.environ.get("BOT_NAME", "Thouser").strip() or "Thouser"
+BOT_NAME = os.environ.get("BOT_NAME", "Mimi").strip() or "Mimi"
 
 # Vẫn giữ model 3.5 làm ưu tiên mặc định và ghép các model dự phòng có sẵn
 MODELS_LIGHT = [
