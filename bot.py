@@ -5,19 +5,12 @@ import re
 import threading
 import time
 import traceback
+from urllib.parse import quote
 import requests
 from flask import Flask, request
 from google import genai
 from zalo_bot import Bot, Update
 from zalo_bot.ext import Dispatcher, CommandHandler, MessageHandler, filters
-
-try:
-    from ddgs import DDGS
-except ImportError:
-    try:
-        from duckduckgo_search import DDGS
-    except ImportError:
-        DDGS = None
 
 ZALO_TOKEN = os.environ.get("ZALO_BOT_TOKEN", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -61,7 +54,7 @@ SYSTEM_INSTRUCTION = (
     "3. Câu hỏi đơn giản trả lời ngắn gọn, súc tích; nhiệm vụ khó giải quyết rõ ràng, đủ ý nhưng gọn.\n"
     "4. Quan sát và học cách nói chuyện, cách xưng hô, sắc thái vui vẻ của các thành viên trong nhóm "
     "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm.\n"
-    "5. TUYỆT ĐỐI KHÔNG tự bịa hoặc tự chế link/URL. Chỉ được dùng đúng link thật được cung cấp trong phần [Kết quả tra cứu]."
+    "5. KHÔNG BAO GIỜ tự bịa hoặc đoán link/mã video/URL. Khi cần đưa link, chỉ dùng link lấy được từ kết quả tra cứu thực tế và đã xác minh hoạt động."
 )
 
 # Lưu đầy đủ lịch sử theo chat_id: chat_id -> {"updated_at": float, "history": [...]}
@@ -82,63 +75,6 @@ def sanitize_reply(text: str) -> str:
     return cleaned
 
 
-def needs_web_lookup(text: str) -> bool:
-    lowered = text.lower()
-    lookup_keywords = [
-        "tra cứu", "tìm kiếm", "tìm giúp", "tìm link", "link", "mở bài", "bài hát",
-        "youtube", "video", "tin tức", "mới nhất", "hiện tại", "giá", "ở đâu", "là gì",
-    ]
-    return any(kw in lowered for kw in lookup_keywords)
-
-
-def fetch_top_share_link(query: str):
-    if DDGS is None:
-        return None
-    try:
-        results = []
-        with DDGS() as ddgs:
-            for item in ddgs.text(query, max_results=5):
-                href = (item.get("href") or item.get("link") or "").strip()
-                title = (item.get("title") or "").strip()
-                snippet = (item.get("body") or item.get("snippet") or "").strip()
-                if href.startswith("http"):
-                    results.append({"title": title, "href": href, "snippet": snippet})
-        if not results:
-            return None
-
-        top = results[0]
-        share_url = top["href"]
-
-        # Truy cập trang kết quả hàng đầu để lấy link chia sẻ/canonical thật nếu có
-        try:
-            resp = requests.get(
-                share_url,
-                timeout=8,
-                headers={"User-Agent": "Mozilla/5.0"},
-                allow_redirects=True,
-            )
-            if resp.ok and resp.url:
-                share_url = resp.url
-                canon_match = re.search(
-                    r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']',
-                    resp.text,
-                    flags=re.IGNORECASE,
-                )
-                if canon_match and canon_match.group(1).startswith("http"):
-                    share_url = canon_match.group(1).strip()
-        except Exception:
-            pass
-
-        return {
-            "title": top["title"],
-            "share_url": share_url,
-            "snippet": top["snippet"],
-        }
-    except Exception as e:
-        print(f"[WEB LOOKUP ERR] {type(e).__name__}: {e}", flush=True)
-        return None
-
-
 def is_complex_task(text: str) -> bool:
     lowered = text.lower()
     if len(text) > 300:
@@ -149,6 +85,63 @@ def is_complex_task(text: str) -> bool:
         "chứng minh", "tối ưu", "viết giúp", "tạo script", "công thức", "mạch", "plc", "esp32",
     ]
     return any(kw in lowered for kw in hard_keywords)
+
+
+def needs_web_lookup(text: str) -> bool:
+    lowered = text.lower()
+    lookup_keywords = [
+        "tra cứu", "tìm", "link", "url", "youtube", "bài hát", "nhạc", "video",
+        "tin tức", "mới nhất", "hôm nay", "giá", "ở đâu", "website", "trang nào",
+    ]
+    return any(kw in lowered for kw in lookup_keywords)
+
+
+def is_url_active(url: str) -> bool:
+    clean_url = url.strip().rstrip(".,);!?]")
+    if not clean_url.startswith(("http://", "https://")):
+        return False
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        # Nếu là link YouTube thì kiểm tra qua oEmbed để chắc chắn video hoạt động
+        if "youtube.com/watch" in clean_url or "youtu.be/" in clean_url or "youtube.com/shorts/" in clean_url:
+            oembed_url = f"https://www.youtube.com/oembed?url={quote(clean_url, safe='')}&format=json"
+            r = requests.get(oembed_url, headers=headers, timeout=6)
+            return r.status_code == 200
+
+        r = requests.head(clean_url, headers=headers, allow_redirects=True, timeout=6)
+        if r.status_code < 400:
+            return True
+        if r.status_code in (403, 405):
+            r_get = requests.get(clean_url, headers=headers, allow_redirects=True, timeout=6, stream=True)
+            return r_get.status_code < 400
+        return False
+    except Exception:
+        return False
+
+
+def filter_active_links_in_text(text: str) -> str:
+    urls = re.findall(r"https?://[^\s<>\"']+", text)
+    if not urls:
+        return text
+
+    result_text = text
+    verified_urls = []
+    for raw_url in urls:
+        clean_url = raw_url.rstrip(".,);!?]")
+        if is_url_active(clean_url):
+            verified_urls.append(clean_url)
+        else:
+            result_text = result_text.replace(raw_url, "")
+
+    # Dọn dẹp khoảng trắng thừa sau khi xóa link chết
+    result_text = re.sub(r"[ \t]{2,}", " ", result_text)
+    result_text = re.sub(r"\n{3,}", "\n\n", result_text).strip()
+
+    if not verified_urls and ("http://" in text or "https://" in text):
+        if not result_text:
+            return "Không tìm thấy link nào đang hoạt động cho yêu cầu này."
+    return result_text
 
 
 def get_or_init_state(chat_id: str) -> dict:
@@ -238,42 +231,27 @@ def build_contents(state: dict, new_user_text: str):
 
 def generate_ai_reply_auto(chat_id: str, user_text: str) -> str:
     state = get_or_init_state(chat_id)
-    lookup_info = None
-    prompt_text = user_text
-
-    if needs_web_lookup(user_text):
-        lookup_info = fetch_top_share_link(user_text)
-        if lookup_info:
-            prompt_text = (
-                f"{user_text}\n\n"
-                f"[Kết quả tra cứu link hàng đầu]\n"
-                f"Tiêu đề: {lookup_info['title']}\n"
-                f"Link chia sẻ: {lookup_info['share_url']}\n"
-                f"Tóm tắt: {lookup_info['snippet']}"
-            )
-        else:
-            prompt_text = (
-                f"{user_text}\n\n"
-                "[Kết quả tra cứu: Không tìm thấy link thật nào từ công cụ tra cứu. "
-                "Tuyệt đối không tự bịa link.]"
-            )
-
-    contents = build_contents(state, prompt_text)
+    contents = build_contents(state, user_text)
     candidate_models = MODELS_HARD if is_complex_task(user_text) else MODELS_LIGHT
+    use_search = needs_web_lookup(user_text)
     last_err = None
 
     for model_name in candidate_models:
         try:
+            cfg = {"system_instruction": SYSTEM_INSTRUCTION}
+            if use_search:
+                cfg["tools"] = [{"google_search": {}}]
+
             response = ai_client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={"system_instruction": SYSTEM_INSTRUCTION},
+                config=cfg,
             )
             raw_text = (getattr(response, "text", None) or "").strip()
             reply_text = sanitize_reply(raw_text)
+            if use_search:
+                reply_text = filter_active_links_in_text(reply_text)
             if reply_text:
-                if lookup_info and lookup_info["share_url"] not in reply_text:
-                    reply_text = f"{reply_text}\n{lookup_info['share_url']}"
                 history = state["history"]
                 history.append({"role": "user", "text": user_text})
                 history.append({"role": "model", "text": reply_text})
