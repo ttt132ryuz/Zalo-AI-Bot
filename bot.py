@@ -8,6 +8,7 @@ import traceback
 import requests
 from flask import Flask, request
 from google import genai
+from google.genai import types
 from zalo_bot import Bot, Update
 from zalo_bot.ext import Dispatcher, CommandHandler, MessageHandler, filters
 
@@ -52,7 +53,11 @@ SYSTEM_INSTRUCTION = (
     "2. Trả lời trực tiếp vào trọng tâm, KHÔNG dài dòng, lan man hay mở đầu rườm rà.\n"
     "3. Câu hỏi đơn giản trả lời ngắn gọn, súc tích; nhiệm vụ khó giải quyết rõ ràng, đủ ý nhưng gọn.\n"
     "4. Quan sát và học cách nói chuyện, cách xưng hô, sắc thái vui vẻ của các thành viên trong nhóm "
-    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm."
+    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm.\n"
+    "5. Tra cứu thực tế và KHÔNG BỊA: Khi cần thông tin thực tế, sự kiện, dữ liệu hoặc link/bài hát/video, "
+    "hãy dùng công cụ tra cứu tìm kiếm để lấy thông tin có thật; TUYỆT ĐỐI KHÔNG tự bịa link YouTube, URL "
+    "hay thông tin không chắc chắn. Nếu không tìm được link/thông tin chính xác, nói thẳng là chưa tìm thấy "
+    "hoặc gợi ý tên bài/từ khóa để tự mở."
 )
 
 # Lưu đầy đủ lịch sử theo chat_id: chat_id -> {"updated_at": float, "history": [...]}
@@ -83,6 +88,16 @@ def is_complex_task(text: str) -> bool:
         "chứng minh", "tối ưu", "viết giúp", "tạo script", "công thức", "mạch", "plc", "esp32",
     ]
     return any(kw in lowered for kw in hard_keywords)
+
+
+def needs_lookup(text: str) -> bool:
+    lowered = text.lower()
+    lookup_keywords = [
+        "tra cứu", "tìm", "tìm kiếm", "search", "link", "youtube", "bài hát", "nhạc", "video",
+        "tin tức", "mới nhất", "hôm nay", "bao nhiêu", "giá", "lịch", "kết quả", "là ai", "ở đâu",
+        "khi nào", "thông tin", "kiểm tra", "xác nhận", "cập nhật",
+    ]
+    return any(kw in lowered for kw in lookup_keywords)
 
 
 def get_or_init_state(chat_id: str) -> dict:
@@ -170,30 +185,44 @@ def build_contents(state: dict, new_user_text: str):
     return contents
 
 
+def build_gen_config(use_search: bool) -> types.GenerateContentConfig:
+    tools = [{"google_search": {}}] if use_search else None
+    return types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        tools=tools,
+    )
+
+
 def generate_ai_reply_auto(chat_id: str, user_text: str) -> str:
     state = get_or_init_state(chat_id)
     contents = build_contents(state, user_text)
     candidate_models = MODELS_HARD if is_complex_task(user_text) else MODELS_LIGHT
+    use_search = needs_lookup(user_text)
     last_err = None
 
-    for model_name in candidate_models:
-        try:
-            response = ai_client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config={"system_instruction": SYSTEM_INSTRUCTION},
-            )
-            raw_text = (getattr(response, "text", None) or "").strip()
-            reply_text = sanitize_reply(raw_text)
-            if reply_text:
-                history = state["history"]
-                history.append({"role": "user", "text": user_text})
-                history.append({"role": "model", "text": reply_text})
-                return reply_text
-        except Exception as e:
-            last_err = f"{model_name}: {type(e).__name__}: {e}"
-            print(f"[AUTO AI FALLBACK] {last_err}", flush=True)
-            continue
+    # Nếu cần tra cứu, thử kèm google_search trước; nếu model/lượt không hỗ trợ tool thì fallback sang thường
+    search_modes = [True, False] if use_search else [False]
+
+    for with_search in search_modes:
+        cfg = build_gen_config(use_search=with_search)
+        for model_name in candidate_models:
+            try:
+                response = ai_client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=cfg,
+                )
+                raw_text = (getattr(response, "text", None) or "").strip()
+                reply_text = sanitize_reply(raw_text)
+                if reply_text:
+                    history = state["history"]
+                    history.append({"role": "user", "text": user_text})
+                    history.append({"role": "model", "text": reply_text})
+                    return reply_text
+            except Exception as e:
+                last_err = f"{model_name}(search={with_search}): {type(e).__name__}: {e}"
+                print(f"[AUTO AI FALLBACK] {last_err}", flush=True)
+                continue
 
     return sanitize_reply(
         f"{BOT_NAME} đang hơi khựng nhẹ, thử nhắn lại giúp mình sau ít giây hoặc gõ /reset nhé. ({last_err})"
