@@ -1,7 +1,6 @@
 import asyncio
 import inspect
 import os
-import re
 import threading
 import time
 import traceback
@@ -17,65 +16,53 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "zalo-bot-secret-token").strip()
 AUTO_SET_WEBHOOK = os.environ.get("AUTO_SET_WEBHOOK", "true").lower() == "true"
 
-BOT_NAME = os.environ.get("BOT_NAME", "Thouser").strip()
-
 if not ZALO_TOKEN:
     raise ValueError("Thiếu biến môi trường ZALO_BOT_TOKEN")
 if not GEMINI_KEY:
     raise ValueError("Thiếu biến môi trường GEMINI_API_KEY")
 
-bot = Bot(token=ZALO_TOKEN)
-ai_client = genai.Client(api_key=GEMINI_KEY)
+BOT_NAME = os.environ.get("BOT_NAME", "Thouser")
 
-# Giữ model 3.5 làm mặc định nhanh/nhẹ, kèm các model dự phòng cho nhiệm vụ khó hoặc khi quá tải
-LIGHT_MODELS = [
+# Vẫn giữ model 3.5 làm ưu tiên mặc định và ghép các model dự phòng có sẵn
+MODELS_LIGHT = [
     m.strip()
-    for m in os.environ.get("LIGHT_MODELS", "gemini-3.5-flash-lite,gemini-2.5-flash").split(",")
-    if m.strip()
-]
-HARD_MODELS = [
-    m.strip()
-    for m in os.environ.get("HARD_MODELS", "gemini-2.5-pro,gemini-2.5-flash,gemini-3.5-flash-lite").split(",")
+    for m in os.environ.get(
+        "GEMINI_MODELS_LIGHT",
+        "gemini-3.5-flash-lite,gemini-2.5-flash-lite,gemini-2.5-flash",
+    ).split(",")
     if m.strip()
 ]
 
-# Giới hạn tài nguyên: tối đa 10 lượt hội thoại/chat và tối đa 40 phòng chat trong RAM
-MAX_HISTORY_TURNS = 10
-MAX_CHATS_IN_MEMORY = 40
-MAX_ZALO_CHUNK = 1750
+MODELS_COMPLEX = [
+    m.strip()
+    for m in os.environ.get(
+        "GEMINI_MODELS_COMPLEX",
+        "gemini-2.5-pro,gemini-2.5-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite",
+    ).split(",")
+    if m.strip()
+]
 
-SYSTEM_INSTRUCTION = f"""Bạn tên là {BOT_NAME}, một trợ lý AI mini thông minh hoạt động trên Zalo.
-Tính cách & phong cách:
-- Tấu hài, dí dỏm, bắt trend nhẹ nhàng, trêu đùa vui vẻ với các thành viên trong nhóm chat nhưng không thô tục, không xúc phạm.
-- Dùng trí tuệ và tư duy logic làm gốc để giải quyết mọi yêu cầu (từ tán gẫu, tấu hài đến lập trình, tính toán, phân tích, giải bài khó).
-- Với câu hỏi hoặc câu trêu đùa đơn giản: trả lời ngắn gọn, súc tích, đúng trọng tâm, không dài dòng.
-- Với nhiệm vụ khó hoặc yêu cầu chi tiết: suy nghĩ kỹ, trình bày rõ ràng, từng bước để giải quyết trọn vẹn.
-- Quy tắc bắt buộc: KHÔNG BAO GIỜ nhắc tới tên "Gemini" hay "Google" trong câu trả lời; nếu ai hỏi bạn là ai hoặc dùng nền tảng gì, hãy tự nhận mình là {BOT_NAME} (trợ lý AI).
-- Giữ mạch trò chuyện tự nhiên theo lịch sử hội thoại hiện tại."""
+MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS", "14"))
+MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "100"))
+SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", "7200"))
 
-# Lưu lịch sử gọn nhẹ: {chat_id: [{"role": "user"|"model", "text": "..."}]}
-conversation_history = {}
+SYSTEM_INSTRUCTION = (
+    f"Tên của bạn là {BOT_NAME}. Bạn là một trợ lý thông minh dùng tư duy logic và suy luận làm gốc "
+    "để giải quyết mọi yêu cầu từ dễ đến khó. "
+    "Tính cách của bạn thoải mái, thân thiện, hài hước kiểu 'tấu hài' duyên dáng, trò chuyện tự nhiên "
+    "như bạn bè trong nhóm chat nhưng vẫn chuẩn xác khi xử lý việc khó. "
+    "Trong cuộc trò chuyện nhóm, hãy chú ý tên người gửi ở đầu mỗi tin nhắn để nhận diện từng thành viên "
+    "và tương tác linh hoạt với họ. "
+    "Quy tắc quan trọng: Không bao giờ nhắc tới tên thương hiệu nền tảng AI đứng sau bạn. "
+    "Với câu hỏi đơn giản hoặc chào hỏi thông thường, hãy trả lời ngắn gọn, súc tích, không lan man. "
+    "Với bài toán, code, phân tích hoặc yêu cầu khó, hãy suy luận kỹ từng bước rồi trình bày rõ ràng, "
+    "dễ đọc trên Zalo."
+)
+
+# Cấu trúc: {chat_id: {"updated_at": float, "history": [{"role": "user"|"model", "text": str}]}}
+sessions = {}
+sessions_lock = threading.Lock()
 app = Flask(__name__)
-
-HARD_KEYWORDS = [
-    "code", "lập trình", "bug", "lỗi", "thuật toán", "tính", "giải", "chứng minh",
-    "phân tích", "so sánh", "thiết kế", "kiến trúc", "tối ưu", "viết hàm", "script",
-    "công thức", "mạch", "đồ án", "báo cáo", "chi tiết", "giải thích sâu", "hướng dẫn"
-]
-
-
-def is_hard_task(text: str) -> bool:
-    lower = text.lower()
-    if len(text) > 220 or "```" in text:
-        return True
-    return any(kw in lower for kw in HARD_KEYWORDS)
-
-
-def sanitize_reply(text: str) -> str:
-    # Đảm bảo không lọt tên nhà cung cấp nền tảng ra tin nhắn gửi trên Zalo
-    cleaned = re.sub(r"\bgemini\b", BOT_NAME, text, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bgoogle\b", "hệ thống", cleaned, flags=re.IGNORECASE)
-    return cleaned.strip()
 
 
 def run_async_or_sync(value):
@@ -104,6 +91,31 @@ def run_async_or_sync(value):
     return value
 
 
+def get_sender_name(update: Update) -> str:
+    msg = getattr(update, "message", None)
+    user = getattr(update, "effective_user", None) or getattr(msg, "from_user", None)
+    if user is not None:
+        display = getattr(user, "display_name", None)
+        if display and str(display).strip():
+            return str(display).strip()
+        first = (getattr(user, "first_name", None) or "").strip()
+        last = (getattr(user, "last_name", None) or "").strip()
+        full = f"{first} {last}".strip()
+        if full:
+            return full
+        username = getattr(user, "username", None)
+        if username and str(username).strip():
+            return str(username).strip()
+    return "Thành viên"
+
+
+def is_group_chat(update: Update) -> bool:
+    msg = getattr(update, "message", None)
+    chat = getattr(msg, "chat", None) if msg else None
+    chat_type = str(getattr(chat, "type", "") or "").lower()
+    return any(k in chat_type for k in ("group", "supergroup", "channel"))
+
+
 def get_chat_id(update: Update) -> str:
     msg = getattr(update, "message", None)
     chat = getattr(msg, "chat", None) if msg else None
@@ -117,73 +129,108 @@ def get_chat_id(update: Update) -> str:
     return "default"
 
 
-def get_sender_name(update: Update) -> str:
-    msg = getattr(update, "message", None)
-    user = getattr(update, "effective_user", None) or getattr(msg, "from_user", None)
-    if user is not None:
-        return (
-            getattr(user, "display_name", None)
-            or getattr(user, "first_name", None)
-            or "đồng chí"
-        )
-    return "đồng chí"
-
-
 def send_reply(update: Update, text: str):
     if update and getattr(update, "message", None):
         run_async_or_sync(update.message.reply_text(text))
 
 
-def build_contents(chat_id: str, new_user_text: str):
-    history = conversation_history.get(chat_id, [])
-    recent = history[-(MAX_HISTORY_TURNS * 2) :]
-    contents = []
-    for item in recent:
-        contents.append({"role": item["role"], "parts": [{"text": item["text"]}]})
-    contents.append({"role": "user", "parts": [{"text": new_user_text}]})
+def cleanup_sessions_locked(now: float):
+    expired = [
+        cid
+        for cid, data in sessions.items()
+        if now - data.get("updated_at", now) > SESSION_TTL_SECONDS
+    ]
+    for cid in expired:
+        sessions.pop(cid, None)
+
+    if len(sessions) > MAX_SESSIONS:
+        ordered = sorted(sessions.items(), key=lambda kv: kv[1].get("updated_at", 0))
+        for cid, _ in ordered[: len(sessions) - MAX_SESSIONS]:
+            sessions.pop(cid, None)
+
+
+def is_complex_task(text: str) -> bool:
+    lowered = text.lower()
+    complex_keywords = (
+        "code",
+        "lập trình",
+        "thuật toán",
+        "phân tích",
+        "so sánh",
+        "giải thích chi tiết",
+        "thiết kế",
+        "kiến trúc",
+        "tính toán",
+        "công thức",
+        "viết hàm",
+        "sửa lỗi",
+        "debug",
+        "tối ưu",
+        "báo cáo",
+        "tổng hợp",
+        "lên kế hoạch",
+        "dịch",
+        "chứng minh",
+    )
+    return len(text) > 160 or text.count("\n") >= 2 or any(k in lowered for k in complex_keywords)
+
+
+def build_contents(chat_id: str, formatted_user_text: str):
+    now = time.time()
+    with sessions_lock:
+        cleanup_sessions_locked(now)
+        entry = sessions.get(chat_id)
+        history = entry["history"] if entry else []
+        recent = history[-MAX_HISTORY_TURNS:]
+
+    contents = [{"role": item["role"], "parts": [{"text": item["text"]}]} for item in recent]
+    contents.append({"role": "user", "parts": [{"text": formatted_user_text}]})
     return contents
 
 
-def trim_memory(active_chat_id: str):
-    if len(conversation_history) <= MAX_CHATS_IN_MEMORY:
-        return
-    for k in list(conversation_history.keys()):
-        if k != active_chat_id:
-            conversation_history.pop(k, None)
-            if len(conversation_history) <= MAX_CHATS_IN_MEMORY:
-                break
+def save_turn(chat_id: str, formatted_user_text: str, reply_text: str):
+    now = time.time()
+    with sessions_lock:
+        cleanup_sessions_locked(now)
+        entry = sessions.setdefault(chat_id, {"updated_at": now, "history": []})
+        entry["updated_at"] = now
+        entry["history"].append({"role": "user", "text": formatted_user_text})
+        entry["history"].append({"role": "model", "text": reply_text})
+        max_items = MAX_HISTORY_TURNS * 2
+        if len(entry["history"]) > max_items:
+            entry["history"] = entry["history"][-max_items:]
 
 
-def generate_ai_reply(chat_id: str, sender_name: str, user_text: str) -> str:
-    hard = is_hard_task(user_text)
-    model_queue = HARD_MODELS if hard else LIGHT_MODELS
+def generate_ai_reply(chat_id: str, formatted_user_text: str, raw_text: str) -> str:
+    complex_mode = is_complex_task(raw_text)
+    candidate_models = MODELS_COMPLEX if complex_mode else MODELS_LIGHT
 
-    # Loại bỏ trùng tên model giữ nguyên thứ tự ưu tiên
-    ordered_models = list(dict.fromkeys(model_queue + LIGHT_MODELS + HARD_MODELS))
+    # Loại bỏ trùng lặp nhưng giữ đúng thứ tự ưu tiên
+    seen = set()
+    ordered_models = []
+    for m in candidate_models + MODELS_LIGHT + MODELS_COMPLEX:
+        if m not in seen:
+            seen.add(m)
+            ordered_models.append(m)
 
-    style_hint = (
-        f"[Người nhắn: {sender_name} | Mức độ: {'NHIỆM VỤ KHÓ - giải kỹ, mạch lạc' if hard else 'ĐƠN GIẢN - trả lời gọn, tấu hài có duyên'}]\n"
-        f"{user_text}"
-    )
-    contents = build_contents(chat_id, style_hint)
-    last_err = ""
+    contents = build_contents(chat_id, formatted_user_text)
+    config = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "max_output_tokens": 1400 if complex_mode else 450,
+        "temperature": 0.75,
+    }
 
+    last_err = None
     for model_name in ordered_models:
         try:
             response = ai_client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={"system_instruction": SYSTEM_INSTRUCTION},
+                config=config,
             )
-            raw_text = (getattr(response, "text", None) or "").strip()
-            if raw_text:
-                reply_text = sanitize_reply(raw_text)
-                history = conversation_history.setdefault(chat_id, [])
-                history.append({"role": "user", "text": f"{sender_name}: {user_text}"})
-                history.append({"role": "model", "text": reply_text})
-                if len(history) > MAX_HISTORY_TURNS * 2:
-                    conversation_history[chat_id] = history[-(MAX_HISTORY_TURNS * 2) :]
-                trim_memory(chat_id)
+            reply_text = (getattr(response, "text", None) or "").strip()
+            if reply_text:
+                save_turn(chat_id, formatted_user_text, reply_text)
                 return reply_text
         except Exception as e:
             last_err = f"{model_name}: {type(e).__name__}: {e}"
@@ -191,42 +238,45 @@ def generate_ai_reply(chat_id: str, sender_name: str, user_text: str) -> str:
             continue
 
     return (
-        f"Ơ kìa, {BOT_NAME} đang hơi 'đơ' nhẹ vì mạng hoặc lượt gọi đang căng. "
-        f"Bạn nhắn lại phát nữa hoặc gõ /reset nhé! ({last_err})"
+        f"Ối, {BOT_NAME} đang hơi lag nhẹ nên chưa bắt kịp ý này. "
+        "Bạn nhắn lại giúp mình hoặc gõ /reset rồi thử lại nhé!"
     )
 
 
 def start(update: Update, context):
-    user_name = get_sender_name(update)
+    sender = get_sender_name(update)
     send_reply(
         update,
-        f"Chào {user_name}! {BOT_NAME} đã lên sóng, sẵn sàng tấu hài cùng nhóm và cân mọi kèo khó! "
-        "Cần xóa trí nhớ cũ thì gõ /reset nhé.",
+        f"Chào {sender}! Mình là {BOT_NAME} đây. Hỏi nhanh đáp gọn hay nhờ giải bài khó "
+        "cứ nhắn thẳng, cần làm lại từ đầu thì gõ /reset nhé!",
     )
 
 
 def reset_chat(update: Update, context):
     chat_id = get_chat_id(update)
-    conversation_history.pop(chat_id, None)
-    send_reply(update, f"Xóa sạch bộ nhớ cũ rồi nhé! {BOT_NAME} lại như tờ giấy trắng tinh.")
+    with sessions_lock:
+        sessions.pop(chat_id, None)
+    send_reply(update, f"Xong nha! {BOT_NAME} đã xóa sạch trí nhớ đoạn cũ, lên kèo chủ đề mới thôi.")
 
 
 def handle_message(update: Update, context):
     if not update or not getattr(update, "message", None) or not getattr(update.message, "text", None):
         return
 
-    user_text = update.message.text.strip()
-    if not user_text:
+    raw_text = update.message.text.strip()
+    if not raw_text:
         return
 
     chat_id = get_chat_id(update)
-    sender_name = get_sender_name(update)
-    reply_text = generate_ai_reply(chat_id, sender_name, user_text)
+    sender = get_sender_name(update)
+    group_flag = "Nhóm chat" if is_group_chat(update) else "Chat riêng"
+    formatted_input = f"[{group_flag} | Người gửi: {sender}]: {raw_text}"
 
-    # Tự động chia đoạn để gửi trọn vẹn câu trả lời dài lên Zalo mà không lỗi giới hạn ký tự
-    for i in range(0, len(reply_text), MAX_ZALO_CHUNK):
-        chunk = reply_text[i : i + MAX_ZALO_CHUNK]
-        send_reply(update, chunk)
+    reply_text = generate_ai_reply(chat_id, formatted_input, raw_text)
+
+    chunk_size = 1800
+    for i in range(0, len(reply_text), chunk_size):
+        send_reply(update, reply_text[i : i + chunk_size])
 
 
 dispatcher = Dispatcher(bot, None, workers=0)
@@ -239,7 +289,7 @@ def register_webhook_with_retry(url: str, secret_token: str, retries: int = 3, t
     if not url:
         return False, "Chưa cấu hình biến môi trường WEBHOOK_URL"
 
-    api_url = f"[https://bot-api.zaloplatforms.com/bot](https://bot-api.zaloplatforms.com/bot){ZALO_TOKEN}/setWebhook"
+    api_url = f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/setWebhook"
     payload = {"url": url, "secret_token": secret_token}
     last_error = ""
 
