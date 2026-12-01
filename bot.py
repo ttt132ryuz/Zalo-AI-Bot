@@ -5,6 +5,7 @@ import re
 import threading
 import time
 import traceback
+from urllib.parse import quote_plus, unquote, urlparse, parse_qs
 import requests
 from flask import Flask, request
 from google import genai
@@ -52,7 +53,10 @@ SYSTEM_INSTRUCTION = (
     "2. Trả lời trực tiếp vào trọng tâm, KHÔNG dài dòng, lan man hay mở đầu rườm rà.\n"
     "3. Câu hỏi đơn giản trả lời ngắn gọn, súc tích; nhiệm vụ khó giải quyết rõ ràng, đủ ý nhưng gọn.\n"
     "4. Quan sát và học cách nói chuyện, cách xưng hô, sắc thái vui vẻ của các thành viên trong nhóm "
-    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm."
+    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm.\n"
+    "5. CHỐNG BỊA ĐẶT: Tuyệt đối KHÔNG tự bịa link (đặc biệt link YouTube, link web), số liệu, sự kiện hay thông tin chưa được kiểm chứng. "
+    "Nếu có [Kết quả tra cứu web], chỉ dựa vào thông tin và URL xuất hiện trong đó. "
+    "Nếu kết quả tra cứu không có hoặc tra cứu lỗi, phải nói thẳng là không tìm thấy / chưa kiểm chứng được, KHÔNG bịa."
 )
 
 # Lưu đầy đủ lịch sử theo chat_id: chat_id -> {"updated_at": float, "history": [...]}
@@ -83,6 +87,105 @@ def is_complex_task(text: str) -> bool:
         "chứng minh", "tối ưu", "viết giúp", "tạo script", "công thức", "mạch", "plc", "esp32",
     ]
     return any(kw in lowered for kw in hard_keywords)
+
+
+def needs_web_search(text: str) -> bool:
+    lowered = text.lower()
+    search_keywords = [
+        "tìm", "tra cứu", "search", "link", "youtube", "bài hát", "nhạc", "video",
+        "tin tức", "mới nhất", "hôm nay", "bao nhiêu", "giá", "ở đâu", "là gì", "ai là",
+        "thông tin", "kiểm tra", "xem giúp", "mở", "web", "trang",
+    ]
+    return any(kw in lowered for kw in search_keywords)
+
+
+def _clean_ddg_url(raw_href: str) -> str:
+    if not raw_href:
+        return ""
+    if raw_href.startswith("//"):
+        raw_href = "https:" + raw_href
+    parsed = urlparse(raw_href)
+    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+        qs = parse_qs(parsed.query)
+        if "uddg" in qs and qs["uddg"]:
+            return unquote(qs["uddg"][0])
+    return raw_href
+
+
+def search_web_real(query: str, max_results: int = 5) -> str:
+    q = (query or "").strip()
+    if not q:
+        return ""
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+    items = []
+
+    # 1. Thử DuckDuckGo HTML search
+    try:
+        url = f"https://html.duckduckgo.com/html/?q={quote_plus(q)}"
+        resp = requests.get(url, headers=headers, timeout=12)
+        if resp.ok and resp.text:
+            # Bắt các khối kết quả phổ biến
+            blocks = re.findall(
+                r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                resp.text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            snippets = re.findall(
+                r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>',
+                resp.text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            flat_snippets = [
+                re.sub(r"<[^>]+>", " ", (s1 or s2 or "")).strip()
+                for s1, s2 in snippets
+            ]
+            flat_snippets = [re.sub(r"\s+", " ", s) for s in flat_snippets]
+
+            for idx, (href, title_html) in enumerate(blocks[:max_results]):
+                clean_url = _clean_ddg_url(href).strip()
+                title = re.sub(r"<[^>]+>", " ", title_html or "")
+                title = re.sub(r"\s+", " ", title).strip()
+                snip = flat_snippets[idx] if idx < len(flat_snippets) else ""
+                if clean_url.startswith("http"):
+                    line = f"- {title} | URL: {clean_url}"
+                    if snip:
+                        line += f" | Tóm tắt: {snip}"
+                    items.append(line)
+    except Exception as e:
+        print(f"[WEB SEARCH HTML ERR] {type(e).__name__}: {e}", flush=True)
+
+    # 2. Nếu chưa có kết quả, thử DuckDuckGo Instant Answer API
+    if not items:
+        try:
+            api_resp = requests.get(
+                "https://api.duckduckgo.com/",
+                params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
+                headers=headers,
+                timeout=10,
+            )
+            if api_resp.ok:
+                data = api_resp.json()
+                abstract = (data.get("AbstractText") or "").strip()
+                abs_url = (data.get("AbstractURL") or "").strip()
+                if abstract:
+                    items.append(f"- {abstract}" + (f" | URL: {abs_url}" if abs_url else ""))
+                for rel in (data.get("RelatedTopics") or [])[:max_results]:
+                    if isinstance(rel, dict) and rel.get("Text"):
+                        u = (rel.get("FirstURL") or "").strip()
+                        items.append(f"- {rel['Text'].strip()}" + (f" | URL: {u}" if u else ""))
+        except Exception as e:
+            print(f"[WEB SEARCH API ERR] {type(e).__name__}: {e}", flush=True)
+
+    if not items:
+        return "[Kết quả tra cứu web: Không tìm thấy kết quả công khai phù hợp trên mạng lúc này]"
+
+    return "[Kết quả tra cứu web (chỉ dùng thông tin/URL có thật dưới đây, không tự bịa thêm link)]\n" + "\n".join(items[:max_results])
 
 
 def get_or_init_state(chat_id: str) -> dict:
@@ -172,7 +275,14 @@ def build_contents(state: dict, new_user_text: str):
 
 def generate_ai_reply_auto(chat_id: str, user_text: str) -> str:
     state = get_or_init_state(chat_id)
-    contents = build_contents(state, user_text)
+
+    prompt_for_model = user_text
+    if needs_web_search(user_text):
+        search_ctx = search_web_real(user_text)
+        if search_ctx:
+            prompt_for_model = f"{user_text}\n\n{search_ctx}"
+
+    contents = build_contents(state, prompt_for_model)
     candidate_models = MODELS_HARD if is_complex_task(user_text) else MODELS_LIGHT
     last_err = None
 
