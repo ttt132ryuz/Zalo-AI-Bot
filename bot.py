@@ -25,7 +25,7 @@ if not GEMINI_KEY:
 bot = Bot(token=ZALO_TOKEN)
 ai_client = genai.Client(api_key=GEMINI_KEY)
 
-# Danh sách model có sẵn: giữ 3.5-flash-lite và hỗ trợ nâng cấp cho tác vụ khó
+# Ưu tiên tốc độ phản hồi nhanh, giữ model 3.5 và các model có sẵn
 MODEL_35_LITE = os.environ.get("GEMINI_MODEL_LITE", "gemini-3.5-flash-lite").strip()
 MODELS_LIGHT = [
     m.strip()
@@ -35,15 +35,13 @@ MODELS_LIGHT = [
 MODELS_HARD = [
     m.strip()
     for m in os.environ.get(
-        "GEMINI_MODELS_HARD", f"gemini-2.5-pro,gemini-2.5-flash,{MODEL_35_LITE}"
+        "GEMINI_MODELS_HARD", f"gemini-2.5-flash,{MODEL_35_LITE},gemini-2.5-pro"
     ).split(",")
     if m.strip()
 ]
 
-# Tiết kiệm tài nguyên RAM & hạn ngạch
-MAX_HISTORY_TURNS = 12
-MAX_ACTIVE_CHATS = 100
-SESSION_TTL_SECONDS = 7200
+# Không cắt giảm lịch sử lưu trong mỗi cuộc trò chuyện
+MAX_ACTIVE_CHATS = int(os.environ.get("MAX_ACTIVE_CHATS", "500"))
 
 BOT_NAME = os.environ.get("BOT_NAME", "Thouser").strip()
 
@@ -57,7 +55,7 @@ SYSTEM_INSTRUCTION = (
     "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm."
 )
 
-# Lưu trạng thái hội thoại: chat_id -> {"updated_at": float, "history": [...]}
+# Lưu đầy đủ lịch sử theo chat_id: chat_id -> {"updated_at": float, "history": [...]}
 chat_states = {}
 app = Flask(__name__)
 
@@ -71,14 +69,13 @@ def sanitize_reply(text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
-    # Loại bỏ nếu mô hình vô tình tự gắn nhãn bối cảnh ở đầu câu
     cleaned = re.sub(r"^\[[^\]]+\]\s*", "", cleaned).strip()
     return cleaned
 
 
 def is_complex_task(text: str) -> bool:
     lowered = text.lower()
-    if len(text) > 220:
+    if len(text) > 300:
         return True
     hard_keywords = [
         "code", "lập trình", "chương trình", "hàm", "bug", "lỗi", "thuật toán", "tính toán",
@@ -88,29 +85,12 @@ def is_complex_task(text: str) -> bool:
     return any(kw in lowered for kw in hard_keywords)
 
 
-def cleanup_old_chats():
-    now = time.time()
-    expired_ids = [
-        cid
-        for cid, state in chat_states.items()
-        if now - state.get("updated_at", now) > SESSION_TTL_SECONDS
-    ]
-    for cid in expired_ids:
-        chat_states.pop(cid, None)
-
-    if len(chat_states) > MAX_ACTIVE_CHATS:
-        sorted_cids = sorted(
-            chat_states.keys(),
-            key=lambda k: chat_states[k].get("updated_at", 0),
-        )
-        for cid in sorted_cids[: len(chat_states) - MAX_ACTIVE_CHATS]:
-            chat_states.pop(cid, None)
-
-
 def get_or_init_state(chat_id: str) -> dict:
-    cleanup_old_chats()
     state = chat_states.get(chat_id)
     if state is None:
+        if len(chat_states) >= MAX_ACTIVE_CHATS:
+            oldest_cid = min(chat_states.keys(), key=lambda k: chat_states[k].get("updated_at", 0))
+            chat_states.pop(oldest_cid, None)
         state = {
             "updated_at": time.time(),
             "history": [],
@@ -185,10 +165,7 @@ def send_reply(update: Update, text: str):
 
 def build_contents(state: dict, new_user_text: str):
     history = state.get("history", [])
-    recent = history[-(MAX_HISTORY_TURNS * 2) :]
-    contents = []
-    for item in recent:
-        contents.append({"role": item["role"], "parts": [{"text": item["text"]}]})
+    contents = [{"role": item["role"], "parts": [{"text": item["text"]}]} for item in history]
     contents.append({"role": "user", "parts": [{"text": new_user_text}]})
     return contents
 
@@ -212,8 +189,6 @@ def generate_ai_reply_auto(chat_id: str, user_text: str) -> str:
                 history = state["history"]
                 history.append({"role": "user", "text": user_text})
                 history.append({"role": "model", "text": reply_text})
-                if len(history) > MAX_HISTORY_TURNS * 2:
-                    state["history"] = history[-(MAX_HISTORY_TURNS * 2) :]
                 return reply_text
         except Exception as e:
             last_err = f"{model_name}: {type(e).__name__}: {e}"
