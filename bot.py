@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import inspect
 import os
 import re
@@ -8,6 +9,7 @@ import traceback
 import requests
 from flask import Flask, request
 from google import genai
+from google.genai import types
 from zalo_bot import Bot, Update
 from zalo_bot.ext import Dispatcher, CommandHandler, MessageHandler, filters
 
@@ -42,6 +44,7 @@ MODELS_HARD = [
 
 # Không cắt giảm lịch sử lưu trong mỗi cuộc trò chuyện
 MAX_ACTIVE_CHATS = int(os.environ.get("MAX_ACTIVE_CHATS", "500"))
+MAX_IMAGE_BYTES = int(os.environ.get("MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))  # 8MB
 
 BOT_NAME = os.environ.get("BOT_NAME", "Thouser").strip()
 
@@ -52,11 +55,14 @@ SYSTEM_INSTRUCTION = (
     "2. Trả lời trực tiếp vào trọng tâm, KHÔNG dài dòng, lan man hay mở đầu rườm rà.\n"
     "3. Câu hỏi đơn giản trả lời ngắn gọn, súc tích; nhiệm vụ khó giải quyết rõ ràng, đủ ý nhưng gọn.\n"
     "4. Quan sát và học cách nói chuyện, cách xưng hô, sắc thái vui vẻ của các thành viên trong nhóm "
-    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm."
+    "từ lịch sử trò chuyện để hòa nhập, giao tiếp thoải mái và tấu hài tự nhiên cùng cả nhóm.\n"
+    "5. Khi người dùng gửi ảnh, hãy quan sát kỹ nội dung ảnh và trả lời đúng yêu cầu (hoặc mô tả/phân tích ngắn gọn, trúng ý)."
 )
 
 # Lưu đầy đủ lịch sử theo chat_id: chat_id -> {"updated_at": float, "history": [...]}
 chat_states = {}
+# Lưu tạm JSON gốc của request webhook theo thread để hỗ trợ lấy ảnh nếu SDK không map hết trường
+webhook_raw_cache = threading.local()
 app = Flask(__name__)
 
 
@@ -73,7 +79,9 @@ def sanitize_reply(text: str) -> str:
     return cleaned
 
 
-def is_complex_task(text: str) -> bool:
+def is_complex_task(text: str, has_images: bool = False) -> bool:
+    if has_images:
+        return True
     lowered = text.lower()
     if len(text) > 300:
         return True
@@ -163,17 +171,134 @@ def send_reply(update: Update, text: str):
         run_async_or_sync(update.message.reply_text(text))
 
 
-def build_contents(state: dict, new_user_text: str):
+def guess_mime_type(url_or_name: str, header_ct: str = "") -> str:
+    ct = (header_ct or "").split(";")[0].strip().lower()
+    if ct.startswith("image/"):
+        return ct
+    low = (url_or_name or "").lower()
+    if ".png" in low:
+        return "image/png"
+    if ".webp" in low:
+        return "image/webp"
+    if ".gif" in low:
+        return "image/gif"
+    return "image/jpeg"
+
+
+def download_image_part(url: str, mime_hint: str = ""):
+    if not url or not isinstance(url, str):
+        return None
+    if url.startswith("data:image/"):
+        match = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", url, re.DOTALL)
+        if match:
+            raw_bytes = base64.b64decode(match.group(2))
+            if len(raw_bytes) <= MAX_IMAGE_BYTES:
+                return types.Part.from_bytes(data=raw_bytes, mime_type=match.group(1))
+        return None
+
+    headers = {}
+    if "zalo" in url and ZALO_TOKEN:
+        headers["access_token"] = ZALO_TOKEN
+
+    resp = requests.get(url, headers=headers, timeout=20)
+    resp.raise_for_status()
+    raw_bytes = resp.content
+    if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+        return None
+    mime = guess_mime_type(url, resp.headers.get("Content-Type", mime_hint))
+    return types.Part.from_bytes(data=raw_bytes, mime_type=mime)
+
+
+def collect_image_candidates_from_obj(obj, out: list):
+    if obj is None or len(out) >= 4:
+        return
+    if isinstance(obj, dict):
+        # Kiểm tra base64 trực tiếp nếu có
+        for b64_key in ("base64", "image_base64", "data"):
+            b64_val = obj.get(b64_key)
+            if isinstance(b64_val, str) and len(b64_val) > 100 and not b64_val.startswith("http"):
+                try:
+                    raw = base64.b64decode(b64_val)
+                    if len(raw) <= MAX_IMAGE_BYTES:
+                        mime = guess_mime_type(str(obj.get("name", "")), str(obj.get("mime_type", "")))
+                        out.append(types.Part.from_bytes(data=raw, mime_type=mime))
+                        return
+                except Exception:
+                    pass
+
+        for u_key in ("url", "file_url", "image_url", "thumb_url", "thumbnail", "src", "download_url"):
+            u_val = obj.get(u_key)
+            if isinstance(u_val, str) and (u_val.startswith("http") or u_val.startswith("data:image/")):
+                part = download_image_part(u_val, str(obj.get("mime_type", "")))
+                if part:
+                    out.append(part)
+                    return
+
+        for v in obj.values():
+            collect_image_candidates_from_obj(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            collect_image_candidates_from_obj(item, out)
+    else:
+        for attr in ("url", "file_url", "image_url", "thumb_url", "thumbnail"):
+            u_val = getattr(obj, attr, None)
+            if isinstance(u_val, str) and (u_val.startswith("http") or u_val.startswith("data:image/")):
+                part = download_image_part(u_val, str(getattr(obj, "mime_type", "") or ""))
+                if part:
+                    out.append(part)
+                    return
+        for attr in ("photo", "photos", "attachments", "attachment", "image", "images", "document"):
+            sub = getattr(obj, attr, None)
+            if sub is not None:
+                collect_image_candidates_from_obj(sub, out)
+
+
+def extract_images_and_text(update: Update):
+    msg = getattr(update, "message", None)
+    text = ""
+    if msg is not None:
+        text = (
+            getattr(msg, "text", None)
+            or getattr(msg, "caption", None)
+            or ""
+        ).strip()
+
+    raw_data = getattr(webhook_raw_cache, "data", None)
+    if not text and isinstance(raw_data, dict):
+        m_dict = raw_data.get("message") or raw_data.get("data") or raw_data
+        if isinstance(m_dict, dict):
+            text = str(m_dict.get("text") or m_dict.get("caption") or "").strip()
+
+    image_parts = []
+    try:
+        if msg is not None:
+            collect_image_candidates_from_obj(msg, image_parts)
+        if not image_parts and isinstance(raw_data, dict):
+            collect_image_candidates_from_obj(raw_data, image_parts)
+    except Exception as e:
+        print(f"[IMAGE EXTRACT ERROR] {type(e).__name__}: {e}", flush=True)
+
+    return text, image_parts
+
+
+def build_contents(state: dict, new_user_text: str, image_parts: list):
     history = state.get("history", [])
     contents = [{"role": item["role"], "parts": [{"text": item["text"]}]} for item in history]
-    contents.append({"role": "user", "parts": [{"text": new_user_text}]})
+    prompt_text = new_user_text or ("Hãy xem và phân tích bức ảnh này giúp mình." if image_parts else "")
+    parts = []
+    if image_parts:
+        parts.extend(image_parts)
+    if prompt_text:
+        parts.append({"text": prompt_text})
+    contents.append({"role": "user", "parts": parts})
     return contents
 
 
-def generate_ai_reply_auto(chat_id: str, user_text: str) -> str:
+def generate_ai_reply_auto(chat_id: str, user_text: str, image_parts: list = None) -> str:
+    image_parts = image_parts or []
     state = get_or_init_state(chat_id)
-    contents = build_contents(state, user_text)
-    candidate_models = MODELS_HARD if is_complex_task(user_text) else MODELS_LIGHT
+    contents = build_contents(state, user_text, image_parts)
+    candidate_models = MODELS_HARD if is_complex_task(user_text, bool(image_parts)) else MODELS_LIGHT
     last_err = None
 
     for model_name in candidate_models:
@@ -186,8 +311,9 @@ def generate_ai_reply_auto(chat_id: str, user_text: str) -> str:
             raw_text = (getattr(response, "text", None) or "").strip()
             reply_text = sanitize_reply(raw_text)
             if reply_text:
+                history_note = user_text if not image_parts else f"[Đã gửi {len(image_parts)} ảnh] {user_text}".strip()
                 history = state["history"]
-                history.append({"role": "user", "text": user_text})
+                history.append({"role": "user", "text": history_note})
                 history.append({"role": "model", "text": reply_text})
                 return reply_text
         except Exception as e:
@@ -214,15 +340,15 @@ def reset_chat(update: Update, context):
 
 
 def handle_message(update: Update, context):
-    if not update or not getattr(update, "message", None) or not getattr(update.message, "text", None):
+    if not update or not getattr(update, "message", None):
         return
 
-    user_text = update.message.text.strip()
-    if not user_text:
+    user_text, image_parts = extract_images_and_text(update)
+    if not user_text and not image_parts:
         return
 
     chat_id = get_chat_id(update)
-    reply_text = generate_ai_reply_auto(chat_id, user_text)
+    reply_text = generate_ai_reply_auto(chat_id, user_text, image_parts=image_parts)
 
     chunk_size = 1800
     for i in range(0, len(reply_text), chunk_size):
@@ -232,7 +358,7 @@ def handle_message(update: Update, context):
 dispatcher = Dispatcher(bot, None, workers=0)
 dispatcher.add_handler(CommandHandler("start", start))
 dispatcher.add_handler(CommandHandler("reset", reset_chat))
-dispatcher.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+dispatcher.add_handler(MessageHandler(~filters.COMMAND, handle_message))
 
 
 def register_webhook_with_retry(url: str, secret_token: str, retries: int = 3, timeout: int = 30):
@@ -267,6 +393,7 @@ def webhook():
         if not data:
             return "ok", 200
 
+        webhook_raw_cache.data = data
         update = Update.de_json(data, bot)
         if update is not None:
             run_async_or_sync(dispatcher.process_update(update))
@@ -275,6 +402,8 @@ def webhook():
         print(f"[WEBHOOK ERROR] {type(e).__name__}: {e}", flush=True)
         traceback.print_exc()
         return "ok", 200
+    finally:
+        webhook_raw_cache.data = None
 
 
 @app.route("/set-webhook", methods=["GET"])
