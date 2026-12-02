@@ -213,8 +213,9 @@ def _download_image_bytes(url: str) -> tuple[bytes | None, str | None]:
 
 
 def _resolve_file_id_url(file_id: str) -> str | None:
-    if not file_id:
-        return None
+    if not resp.ok or not resp.content:
+            print(f"[IMAGE DOWNLOAD FAIL] status={resp.status_code} url={url}", flush=True)
+            return None, None
     try:
         resp = requests.get(
             f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/getFile",
@@ -447,6 +448,10 @@ def webhook():
             return "ok", 200
 
         update = Update.de_json(data, bot)
+        if update is not None:
+            if not getattr(getattr(update, "message", None), "text", None):
+                print(f"[RAW UPDATE NO TEXT] {data}", flush=True)
+            chat_id = get_chat_id(update)
         if update is not None:
             chat_id = get_chat_id(update)
             if getattr(dispatcher, "chat_data", None) is not None:
