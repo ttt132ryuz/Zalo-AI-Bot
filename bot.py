@@ -43,7 +43,7 @@ MODELS_HARD = [
 
 # Không cắt giảm lịch sử lưu trong mỗi cuộc trò chuyện
 MAX_ACTIVE_CHATS = int(os.environ.get("MAX_ACTIVE_CHATS", "500"))
-MAX_IMAGE_BYTES = int(os.environ.get("MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
+MAX_IMAGE_BYTES = int(os.environ.get("MAX_IMAGE_BYTES", str(12 * 1024 * 1024)))
 
 BOT_NAME = os.environ.get("BOT_NAME", "Thouser").strip()
 
@@ -59,6 +59,8 @@ SYSTEM_INSTRUCTION = (
 
 # Lưu đầy đủ lịch sử theo chat_id: chat_id -> {"updated_at": float, "history": [...]}
 chat_states = {}
+# Lưu tạm raw webhook JSON theo thread hiện tại để đọc ảnh chính xác từ payload Zalo
+_thread_raw_payload = threading.local()
 app = Flask(__name__)
 
 
@@ -125,12 +127,16 @@ def run_async_or_sync(value):
         if loop and loop.is_running():
             result_box = {}
             err_box = {}
+            captured_raw = getattr(_thread_raw_payload, "data", None)
 
             def _runner():
+                _thread_raw_payload.data = captured_raw
                 try:
                     result_box["res"] = asyncio.run(value)
                 except Exception as exc:
                     err_box["err"] = exc
+                finally:
+                    _thread_raw_payload.data = None
 
             t = threading.Thread(target=_runner)
             t.start()
@@ -166,7 +172,6 @@ def send_reply(update: Update, text: str):
 
 
 def detect_image_mime_type(data: bytes, hint: str = "") -> str:
-    hint_lower = (hint or "").lower()
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -174,99 +179,152 @@ def detect_image_mime_type(data: bytes, hint: str = "") -> str:
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
 
-    if ".png" in hint_lower or "image/png" in hint_lower:
+    hint_lower = (hint or "").lower()
+    if "png" in hint_lower:
         return "image/png"
-    if ".webp" in hint_lower or "image/webp" in hint_lower:
+    if "webp" in hint_lower:
         return "image/webp"
-    if ".jpg" in hint_lower or ".jpeg" in hint_lower or "image/jpeg" in hint_lower:
+    if "jpg" in hint_lower or "jpeg" in hint_lower or "image" in hint_lower:
         return "image/jpeg"
     return ""
 
 
-def _extract_image_sources(message) -> list:
-    sources = []
-    if not message:
-        return sources
+def _collect_media_from_any(obj, urls: list, file_ids: list, visited: set, depth: int = 0):
+    if obj is None or depth > 8:
+        return
 
-    # 1. Thuộc tính photo / photos từ zalo_bot
-    for attr in ("photo", "photos", "images", "attachments", "document"):
-        val = getattr(message, attr, None)
-        if not val:
-            continue
-        items = val if isinstance(val, (list, tuple)) else [val]
-        for item in items:
-            if isinstance(item, str):
-                sources.append({"url": item, "obj": None, "hint": item})
-            elif isinstance(item, dict):
-                url = item.get("url") or item.get("file_url") or item.get("link") or ""
-                hint = " ".join(
-                    str(item.get(k) or "") for k in ("url", "file_url", "mime_type", "type", "name", "filename")
-                )
-                sources.append({"url": url, "obj": item, "hint": hint})
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith(("http://", "https://")):
+            urls.append(s)
+        return
+
+    if isinstance(obj, (bytes, bytearray)):
+        return
+
+    if isinstance(obj, dict):
+        obj_id = id(obj)
+        if obj_id in visited:
+            return
+        visited.add(obj_id)
+
+        for k, v in obj.items():
+            key_str = str(k).lower()
+            if isinstance(v, str) and v.strip():
+                val_s = v.strip()
+                if val_s.startswith(("http://", "https://")) and any(
+                    t in key_str for t in ("url", "photo", "image", "img", "pic", "file", "link", "path", "src")
+                ):
+                    urls.append(val_s)
+                elif "file_id" in key_str or key_str in {"photo_id", "image_id", "media_id"}:
+                    file_ids.append(val_s)
             else:
-                url = (
-                    getattr(item, "url", None)
-                    or getattr(item, "file_url", None)
-                    or getattr(item, "link", None)
-                    or ""
-                )
-                hint = " ".join(
-                    str(getattr(item, k, None) or "")
-                    for k in ("url", "file_url", "mime_type", "type", "name", "file_name")
-                )
-                sources.append({"url": url, "obj": item, "hint": hint})
+                _collect_media_from_any(v, urls, file_ids, visited, depth + 1)
+        return
 
-    return sources
+    if isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            _collect_media_from_any(item, urls, file_ids, visited, depth + 1)
+        return
+
+    # Đối tượng Python của zalo_bot
+    obj_id = id(obj)
+    if obj_id in visited:
+        return
+    visited.add(obj_id)
+
+    for attr in dir(obj):
+        if attr.startswith("_"):
+            continue
+        try:
+            val = getattr(obj, attr)
+        except Exception:
+            continue
+        if callable(val):
+            continue
+        attr_l = attr.lower()
+        if isinstance(val, str) and val.strip():
+            val_s = val.strip()
+            if val_s.startswith(("http://", "https://")) and any(
+                t in attr_l for t in ("url", "photo", "image", "img", "pic", "file", "link", "path")
+            ):
+                urls.append(val_s)
+            elif "file_id" in attr_l or attr_l in {"photo_id", "image_id"}:
+                file_ids.append(val_s)
+        elif isinstance(val, (dict, list, tuple)) or hasattr(val, "__dict__"):
+            _collect_media_from_any(val, urls, file_ids, visited, depth + 1)
 
 
-def _download_bytes_from_source(src: dict) -> tuple[bytes, str]:
-    obj = src.get("obj")
-    url = (src.get("url") or "").strip()
-    hint = src.get("hint") or url
+def _resolve_file_id_to_url(file_id: str) -> str:
+    if not file_id:
+        return ""
+    try:
+        api_url = f"https://bot-api.zaloplatforms.com/bot{ZALO_TOKEN}/getFile"
+        resp = requests.get(api_url, params={"file_id": file_id}, timeout=15)
+        if resp.ok:
+            data = resp.json()
+            result = data.get("result") or data.get("data") or {}
+            path = result.get("file_path") or result.get("url") or result.get("file_url") or ""
+            if path:
+                if path.startswith(("http://", "https://")):
+                    return path
+                return f"https://bot-api.zaloplatforms.com/file/bot{ZALO_TOKEN}/{path.lstrip('/')}"
+    except Exception as e:
+        print(f"[ZALO GET_FILE API ERROR] {type(e).__name__}: {e}", flush=True)
+    return ""
 
-    # Thử tải qua phương thức của đối tượng zalo_bot nếu có (get_file / download)
-    if obj is not None and not isinstance(obj, dict):
-        file_id = getattr(obj, "file_id", None) or getattr(obj, "id", None)
-        if file_id and hasattr(bot, "get_file"):
-            try:
-                file_obj = run_async_or_sync(bot.get_file(file_id))
-                f_url = getattr(file_obj, "file_path", None) or getattr(file_obj, "url", None) or url
-                if hasattr(file_obj, "download_as_bytearray"):
-                    raw = bytes(run_async_or_sync(file_obj.download_as_bytearray()))
-                    mime = detect_image_mime_type(raw, f"{hint} {f_url}")
-                    if mime:
-                        return raw[:MAX_IMAGE_BYTES], mime
-                if f_url:
-                    url = f_url
-            except Exception as e:
-                print(f"[ZALO IMAGE GET_FILE WARN] {type(e).__name__}: {e}", flush=True)
 
-    if url:
-        headers = {}
-        if ZALO_TOKEN and "zalo" in url.lower():
-            headers["Authorization"] = f"Bearer {ZALO_TOKEN}"
-        resp = requests.get(url, headers=headers, timeout=25)
-        resp.raise_for_status()
-        content_type = resp.headers.get("Content-Type", "")
-        raw = resp.content[:MAX_IMAGE_BYTES]
-        mime = detect_image_mime_type(raw, f"{hint} {url} {content_type}")
-        if mime:
-            return raw, mime
-
+def _fetch_image_bytes(url: str) -> tuple[bytes, str]:
+    header_variants = [
+        {"User-Agent": "Mozilla/5.0"},
+        {"Authorization": f"Bearer {ZALO_TOKEN}", "User-Agent": "Mozilla/5.0"},
+    ]
+    for headers in header_variants:
+        try:
+            resp = requests.get(url, headers=headers, timeout=25)
+            if not resp.ok:
+                continue
+            raw = resp.content[:MAX_IMAGE_BYTES]
+            if not raw:
+                continue
+            ctype = resp.headers.get("Content-Type", "")
+            mime = detect_image_mime_type(raw, f"{url} {ctype}")
+            # Nếu tải được file nhị phân không phải HTML/JSON và có đuôi ảnh phổ biến thì coi là ảnh
+            if not mime and "text/html" not in ctype.lower() and "application/json" not in ctype.lower():
+                if any(ext in url.lower() for ext in (".jpg", ".jpeg", ".png", ".webp")) or "image" in ctype.lower():
+                    mime = "image/jpeg"
+            if mime in {"image/jpeg", "image/png", "image/webp"}:
+                return raw, mime
+        except Exception as e:
+            print(f"[ZALO IMAGE FETCH WARN] {url} -> {type(e).__name__}: {e}", flush=True)
     return b"", ""
 
 
 def extract_images_from_update(update: Update) -> list[tuple[bytes, str]]:
-    msg = getattr(update, "message", None)
-    sources = _extract_image_sources(msg)
+    raw_payload = getattr(_thread_raw_payload, "data", None)
+    urls = []
+    file_ids = []
+    visited = set()
+
+    if raw_payload is not None:
+        _collect_media_from_any(raw_payload, urls, file_ids, visited)
+    _collect_media_from_any(getattr(update, "message", None), urls, file_ids, visited)
+
+    for fid in dict.fromkeys(file_ids):
+        resolved = _resolve_file_id_to_url(fid)
+        if resolved:
+            urls.append(resolved)
+
+    unique_urls = list(dict.fromkeys(urls))
+    print(f"[ZALO PHOTO DEBUG] urls={unique_urls} | file_ids={list(dict.fromkeys(file_ids))}", flush=True)
+
     images = []
-    for src in sources:
-        try:
-            raw, mime = _download_bytes_from_source(src)
-            if raw and mime in {"image/jpeg", "image/png", "image/webp"}:
-                images.append((raw, mime))
-        except Exception as e:
-            print(f"[ZALO IMAGE DOWNLOAD ERROR] {type(e).__name__}: {e}", flush=True)
+    for u in unique_urls:
+        raw, mime = _fetch_image_bytes(u)
+        if raw and mime:
+            images.append((raw, mime))
+            if len(images) >= 4:
+                break
     return images
 
 
@@ -426,9 +484,18 @@ def webhook():
         if not data:
             return "ok", 200
 
-        update = Update.de_json(data, bot)
-        if update is not None:
-            run_async_or_sync(dispatcher.process_update(update))
+        _thread_raw_payload.data = data
+        try:
+            update = Update.de_json(data, bot)
+            if update is not None:
+                # Nếu là tin nhắn không có .text (ví dụ gửi ảnh) và filters.PHOTO không bắt kịp, vẫn gọi xử lý ảnh
+                msg = getattr(update, "message", None)
+                if msg is not None and not getattr(msg, "text", None):
+                    handle_photo(update, None)
+                else:
+                    run_async_or_sync(dispatcher.process_update(update))
+        finally:
+            _thread_raw_payload.data = None
         return "ok", 200
     except Exception as e:
         print(f"[WEBHOOK ERROR] {type(e).__name__}: {e}", flush=True)
